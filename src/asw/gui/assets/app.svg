@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- 音频分离工作台图标。色值全部取自 design-system/tokens/theme.py：
+       SURFACE_0 #0d1015 / SURFACE_1 #14181f / BORDER_SUBTLE #242a34 /
+       TEXT_PRIMARY #dfe6f0 / ACTION_BASE #6aa9e0。改色先改 tokens 再改这里。 -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14181f"/>
+      <stop offset="1" stop-color="#0d1015"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 深色圆角方板：与 daw-tools / sfx-tools / name-craft 等同族图标一致 -->
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#plate)"/>
+  <rect x="7" y="7" width="242" height="242" rx="57" fill="none" stroke="#242a34" stroke-width="2"/>
+
+  <!-- 输入：一段混音波形 -->
+  <g stroke="#dfe6f0" stroke-width="18" stroke-linecap="round">
+    <line x1="46" y1="100" x2="46" y2="156"/>
+    <line x1="74" y1="72" x2="74" y2="184"/>
+    <line x1="102" y1="92" x2="102" y2="164"/>
+  </g>
+
+  <!-- 分离 -->
+  <path d="M126 102 L152 128 L126 154" fill="none" stroke="#6aa9e0"
+        stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 输出：三条分轨 -->
+  <g fill="#6aa9e0">
+    <rect x="168" y="82" width="50" height="16" rx="8"/>
+    <rect x="168" y="120" width="36" height="16" rx="8"/>
+    <rect x="168" y="158" width="50" height="16" rx="8"/>
+  </g>
+</svg>

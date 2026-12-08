@@ -21,6 +21,9 @@ from .worker import Job, SeparationWorker
 AUDIO_EXT = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wma",
              ".aiff", ".aif", ".opus", ".mp4", ".mkv", ".mov", ".avi", ".mxf"}
 
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "assets", "app.ico")
+
 PAGE_ORDER = ("film", "music")
 PAGE_LABEL = {"film": "影视 · 对白 / 音乐 / 音效", "music": "音乐 · 人声 / 伴奏"}
 
@@ -117,6 +120,8 @@ class MainWindow(QtWidgets.QMainWindow):
                  device="cuda"):
         super().__init__()
         self.setWindowTitle("音频分离工作台 %s" % __version__)
+        if os.path.isfile(ICON_PATH):
+            self.setWindowIcon(QtGui.QIcon(ICON_PATH))
         self.resize(1080, 760)
         self.setAcceptDrops(True)
 
@@ -599,6 +604,8 @@ class MainWindow(QtWidgets.QMainWindow):
 def run(files=None, out_dir=None, page="film", model_id=None, device="cuda"):
     fftfix.install()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    if os.path.isfile(ICON_PATH):
+        app.setWindowIcon(QtGui.QIcon(ICON_PATH))     # 任务栏也用同一枚图标
     app.setStyleSheet(QSS + EXTRA_QSS)
     win = MainWindow(files=files, out_dir=out_dir, page=page, model_id=model_id,
                      device=device)

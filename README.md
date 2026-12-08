@@ -18,9 +18,10 @@ src/asw/
   engines/        三个引擎适配器 + 统一接口
   cli.py          命令行入口（list / separate / gui）
   gui/            PySide6 界面：app.py 主窗口、worker.py 后台线程、idw_theme.py 主题副本
+    assets/       app.svg（图标源）、app.ico 与 app.png（生成物）
 models.json       权重与代码路径登记（绝对路径，不复制权重）
 tests/            test_core.py 后端单测、gui_smoke.py 界面自测（离屏）
-tools/            check-theme-sync.ps1 核对主题副本与 design-system 源文件是否同步
+tools/            check-theme-sync.ps1 核对主题副本；make_icon.py 由 SVG 渲染并打包图标
 ```
 
 源码仓只放代码：venv 与权重都在仓库外（`D:/My-Software/AudioWorkbench/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`）。
@@ -56,6 +57,16 @@ $env:QT_QPA_PLATFORM='offscreen'; python tests/gui_smoke.py
 ```
 
 界面颜色全部来自 `gui/idw_theme.py`（design-system 的 vendored 副本），界面代码里不写色值；副本与源文件是否同步用 `tools/check-theme-sync.ps1` 核对。
+
+## 图标
+
+`src/asw/gui/assets/app.svg` 是图标源文件（手绘 SVG，色值取自 design-system token：深色圆角方板＋白波形＋蓝色箭头与三条分轨），窗口标题栏与任务栏都用它。改图标只改 SVG，然后重跑：
+
+```
+python tools/make_icon.py
+```
+
+脚本用 PySide6 的 `QSvgRenderer` 渲染 16/24/32/48/64/128/256 七个尺寸并打包成 `app.ico`（≤64 写 BMP 条目、≥128 写 PNG 条目）与 `app.png` 预览。风格与 daw-tools、sfx-tools、name-craft 等同族图标一致：深黑圆角方板、单一扁平图形、蓝＋白、无渐变无立体。
 
 ## 依赖与来源
 
