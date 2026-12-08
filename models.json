@@ -1,0 +1,38 @@
+{
+  "_note": "权重与第三方代码只登记路径，不复制。路径为本机实况，换机需改这里。",
+  "engine_roots": {
+    "bandit_code": "D:/My-Software/BanditV2/bandit-v2",
+    "uvr_app": "D:/My-Software/UVR5/app"
+  },
+  "models": {
+    "bandit_multi": {
+      "engine": "bandit",
+      "title": "Bandit v2 multi（多语种）",
+      "page": "film",
+      "weights": "D:/My-Software/BanditV2/weights/checkpoint-multi.ckpt",
+      "sample_rate": 48000,
+      "tracks": ["speech", "music", "sfx"],
+      "options": {"chunk_seconds": 8.0, "hop_seconds": 1.0, "batch_size": 4}
+    },
+    "mdx23c_instvoc_hq": {
+      "engine": "mdx23c",
+      "title": "MDX23C-InstVoc HQ",
+      "page": "music",
+      "weights": "D:/My-Software/UVR5/app/models/MDX_Net_Models/MDX23C-8KFFT-InstVoc_HQ.ckpt",
+      "config": "D:/My-Software/UVR5/app/models/MDX_Net_Models/model_data/mdx_c_configs/model_2_stem_full_band_8k.yaml",
+      "sample_rate": 44100,
+      "tracks": ["vocals", "instrumental"],
+      "options": {"overlap": 2, "batch_size": 2}
+    },
+    "htdemucs_ft": {
+      "engine": "demucs",
+      "title": "Demucs v4 htdemucs_ft",
+      "page": "music",
+      "repo": "D:/My-Software/UVR5/app/models/Demucs_Models/v3_v4_repo",
+      "model_name": "htdemucs_ft",
+      "sample_rate": 44100,
+      "tracks": ["drums", "bass", "other", "vocals"],
+      "options": {"shifts": 1, "overlap": 0.25, "split": true}
+    }
+  }
+}

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audio-workbench"
+version = "0.1.0"
+description = "音频分离工作台：影视三轨 / 音乐人声伴奏，多引擎统一后端"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
