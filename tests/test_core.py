@@ -4,6 +4,7 @@
     python -m unittest discover -s tests -v
 """
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,46 @@ class TestFftFix(unittest.TestCase):
         self.assertIn(first, (True, False))
         self.assertFalse(second)
         self.assertTrue(fftfix.status())
+
+
+class TestCatalogParity(unittest.TestCase):
+    """catalog（服务端用，不导入 torch）与 engines（推理侧）口径必须一致。"""
+
+    def test_describe_matches_engines(self):
+        from stemdeck import catalog
+
+        a = {r["id"]: r for r in catalog.describe()}
+        b = {r["id"]: r for r in engines.describe()}
+        self.assertEqual(sorted(a), sorted(b))
+        for model_id in b:
+            for field in ("engine", "title", "page", "sample_rate", "tracks", "missing"):
+                self.assertEqual(a[model_id][field], b[model_id][field],
+                                 "%s 的 %s 两处口径不一致" % (model_id, field))
+
+    def test_resolve_matches_engines(self):
+        from stemdeck import catalog
+
+        for engine in ("bandit", "mdx23c", "demucs"):
+            self.assertEqual(catalog.resolve(engine=engine),
+                             engines.resolve(engine=engine))
+        with self.assertRaises(KeyError):
+            catalog.resolve(engine="nope")
+
+    def test_final_name_matches_save_wav(self):
+        from stemdeck import proto
+
+        tmp = tempfile.mkdtemp()
+        try:
+            x = torch.zeros(2, 4800)
+            name1 = proto.final_name(tmp, "a", "speech")
+            p1 = audio.save_wav(os.path.join(tmp, "a_speech.wav"), x, 48000)
+            self.assertEqual(os.path.basename(p1), name1)
+            name2 = proto.final_name(tmp, "a", "speech")
+            p2 = audio.save_wav(os.path.join(tmp, "a_speech.wav"), x, 48000)
+            self.assertEqual(os.path.basename(p2), name2)
+            self.assertNotEqual(name1, name2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

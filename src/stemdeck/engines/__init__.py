@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """引擎工厂与清单。"""
+from ..catalog import DEFAULT_MODEL, PAGE_TITLES  # 不导入 torch 的清单口径，单一真源
 from .bandit import BanditEngine
 from .base import Cancelled, Engine, Track
 from .demucs_ft import DemucsEngine
@@ -9,15 +10,6 @@ ENGINE_CLASSES = {
     "bandit": BanditEngine,
     "mdx23c": MDX23CEngine,
     "demucs": DemucsEngine,
-}
-
-PAGE_TITLES = {"film": "影视", "music": "音乐"}
-
-# 引擎 → 默认模型 id（同引擎多模型时用 --model 指定）
-DEFAULT_MODEL = {
-    "bandit": "bandit_multi",
-    "mdx23c": "mdx23c_instvoc_hq",
-    "demucs": "htdemucs_ft",
 }
 
 

@@ -3,18 +3,29 @@
 
     python -m stemdeck.cli list
     python -m stemdeck.cli separate 输入.wav --engine bandit --out 输出目录
+    python -m stemdeck.cli separate 输入.wav --engine bandit --serve   # 经常驻服务
+    python -m stemdeck.cli serve        # 起常驻服务（不加载 torch）
+    python -m stemdeck.cli status       # 看服务与任务
+    python -m stemdeck.cli stop         # 请服务退出
 """
 import argparse
 import os
 import sys
 import time
 
-# 早于任何模型导入安装补丁
-from . import fftfix
 
-fftfix.install()
+def _torch():
+    """按需装 FFT 补丁并导入 torch。
 
-import torch  # noqa: E402
+    serve / status / stop 三个子命令不碰模型，所以不能在这里无条件导入 torch：
+    服务端进程要保持轻，且不能自己占一份显存。
+    """
+    from . import fftfix
+
+    fftfix.install()
+    import torch
+
+    return torch
 
 
 def _fmt_tracks(tracks):
@@ -22,6 +33,7 @@ def _fmt_tracks(tracks):
 
 
 def cmd_list(args):
+    torch = _torch()
     from . import engines
 
     rows = engines.describe()
@@ -32,13 +44,23 @@ def cmd_list(args):
         print("%-22s %-6s %-8s %-26s %-8s %s" % (
             r["id"], r["page"], r["engine"], " ".join(r["tracks"]),
             r["sample_rate"], status))
-    print("\nfftfix:", "已安装" if fftfix.status() else "未安装",
+    print("\nfftfix:", "已安装" if _fftfix_status() else "未安装",
           "| cuda:", torch.cuda.is_available(),
           "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "无 GPU")
     return 0
 
 
+def _fftfix_status():
+    from . import fftfix
+
+    return fftfix.status()
+
+
 def cmd_separate(args):
+    if args.serve:
+        return _separate_via_serve(args)
+
+    torch = _torch()
     from . import audio, engines, registry
 
     model_id = engines.resolve(model_id=args.model, engine=args.engine)
@@ -93,7 +115,163 @@ def cmd_separate(args):
     return 0
 
 
+def _separate_via_serve(args):
+    """经常驻服务执行：证明服务可被「第二个前端」复用。"""
+    from . import client as client_mod
+
+    params = {
+        "input": args.input,
+        "out_dir": args.out,
+        "model_id": args.model,
+        "engine": args.engine,
+        "tracks": args.tracks,
+        "device": args.device,
+        "overwrite": args.overwrite,
+        "client": "cli",
+    }
+    last = [0.0]
+
+    def on_progress(job_id, data):
+        now = time.time()
+        if now - last[0] > 0.5 or data.get("done") == data.get("total"):
+            last[0] = now
+            eta = data.get("eta")
+            print("  进度 %d/%d（%.0f%%）%s" % (
+                data.get("done", 0), data.get("total", 0), data.get("percent", 0.0),
+                "，剩余约 %.0f s" % eta if eta else ""))
+
+    def on_state(job_id, data):
+        state = data.get("state")
+        if state and state != "queued":
+            print("  状态：%s" % state)
+
+    try:
+        job = client_mod.run_job(on_progress=on_progress,
+                                 on_state=on_state, **params)
+    except client_mod.ServeError as exc:
+        print("经服务分离失败：%s" % exc.message)
+        if exc.hint:
+            print(exc.hint)
+        return 3
+
+    if job.get("state") != "done":
+        err = job.get("error") or {}
+        print("任务未完成（%s）：%s" % (job.get("state"), err.get("message") or job.get("note")))
+        if err.get("hint"):
+            print(err["hint"])
+        return 4
+
+    for out in job.get("outputs", []):
+        print("  写出 %s（%.2f s，峰值 %.3f）" % (
+            out["name"], out.get("seconds") or 0.0, out.get("peak") or 0.0))
+    timing = job.get("timing") or {}
+    print("完成：分离 %.1f s，实时率 %.2fx（%.1f s 音频）" % (
+        timing.get("separate", 0.0), timing.get("realtime", 0.0),
+        timing.get("duration", 0.0)))
+    if timing.get("vram_peak_gb"):
+        print("显存峰值 %.2f GB" % timing["vram_peak_gb"])
+    print("输出目录：%s" % job["params"]["out_dir"])
+    return 0
+
+
+def cmd_serve(args):
+    from . import serve
+
+    cfg = serve.ServeConfig(
+        host=args.host, port=args.port, device=args.device,
+        idle_timeout=args.idle_timeout, cancel_grace=args.cancel_grace,
+        log_file=args.log_file, log_level=args.log_level)
+    server = serve.Server(cfg)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
+    return 0
+
+
+def _print_job(job):
+    print("任务 %s：%s" % (job.get("id"), job.get("state")))
+    params = job.get("params") or {}
+    print("  模型 %s（%s），输入 %s" % (params.get("model_id"), params.get("device"),
+                                 params.get("input")))
+    prog = job.get("progress") or {}
+    if prog.get("total"):
+        print("  进度 %d/%d（%.1f%%）" % (prog.get("done", 0), prog["total"],
+                                  prog.get("percent", 0.0)))
+    for out in job.get("outputs", []):
+        print("  输出 %s → %s" % (out["key"], out["path"]))
+    err = job.get("error")
+    if err:
+        print("  错误［%s］%s" % (err.get("code"), err.get("message")))
+        if err.get("hint"):
+            print("  提示：%s" % err["hint"])
+    if job.get("note"):
+        print("  备注：%s" % job["note"])
+
+
+def cmd_status(args):
+    from . import client as client_mod
+
+    try:
+        with client_mod.Client(client="cli") as cli:
+            if args.job:
+                _print_job(cli.status(args.job)["job"])
+                return 0
+            st = cli.status()
+            jobs = cli.jobs(limit=args.limit)["jobs"]
+    except client_mod.ServeError as exc:
+        print("服务不可用：%s" % exc.message)
+        if exc.hint:
+            print(exc.hint)
+        return 3
+
+    worker = st.get("worker") or {}
+    print("服务 pid %s，已运行 %.1f s，协议 v%s" % (st["pid"], st["uptime"],
+                                          st["protocol"]))
+    print("默认设备 %s，空载卸载 %.0f s，取消宽限 %.0f s" % (
+        st["device"], st["idle_timeout"], st["cancel_grace"]))
+    if worker.get("running"):
+        print("推理子进程 pid %s：模型 %s（%s，%s Hz），%s，空载 %.1f s" % (
+            worker.get("pid"), worker.get("model"), worker.get("device"),
+            worker.get("sample_rate"), "忙" if worker.get("busy") else "空闲",
+            worker.get("idle_seconds") or 0.0))
+    else:
+        print("推理子进程：未运行（模型已卸载）")
+    queue_info = st.get("queue") or {}
+    print("队列：运行中 %s，排队 %d 个" % (queue_info.get("running") or "无",
+                                len(queue_info.get("pending") or [])))
+    gpu = st.get("gpu")
+    if gpu:
+        print("显存：%d / %d MiB（%s）" % (gpu["used_mib"], gpu["total_mib"], gpu["name"]))
+    env = st.get("env") or {}
+    if env:
+        print("环境：torch %s，cuda %s，%s" % (env.get("torch"), env.get("cuda"),
+                                        env.get("gpu") or "无 GPU"))
+    if jobs:
+        print("最近任务：")
+        for job in jobs:
+            print("  %s  %-9s %s" % (job["id"], job["state"],
+                                   (job.get("params") or {}).get("model_id")))
+    return 0
+
+
+def cmd_stop(args):
+    from . import client as client_mod
+
+    try:
+        with client_mod.Client(client="cli") as cli:
+            cli.shutdown()
+    except client_mod.ServeError as exc:
+        print("服务不可用：%s" % exc.message)
+        if exc.hint:
+            print(exc.hint)
+        return 3
+    print("已请求服务停止")
+    return 0
+
+
 def cmd_gui(args):
+    _torch()
     try:
         from .gui import app as gui_app
     except ImportError as exc:
@@ -118,6 +296,8 @@ def build_parser():
     ps.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     ps.add_argument("--tracks", help="只导出指定轨道，逗号分隔")
     ps.add_argument("--overwrite", action="store_true")
+    ps.add_argument("--serve", action="store_true",
+                    help="经常驻服务执行（服务未启动会明确报错，不静默重试）")
     ps.set_defaults(func=cmd_separate)
 
     pg = sub.add_parser("gui", help="打开图形界面")
@@ -127,6 +307,27 @@ def build_parser():
     pg.add_argument("--model", help="预选模型 id")
     pg.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     pg.set_defaults(func=cmd_gui)
+
+    pv = sub.add_parser("serve", help="起常驻服务（回环 TCP＋令牌握手）")
+    pv.add_argument("--host", default="127.0.0.1")
+    pv.add_argument("--port", type=int, default=0, help="0＝自动挑空闲端口")
+    pv.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    pv.add_argument("--idle-timeout", type=float, default=600.0,
+                    help="空载多少秒后卸载模型；0＝不卸载")
+    pv.add_argument("--cancel-grace", type=float, default=5.0,
+                    help="软取消超期多少秒后硬杀推理子进程")
+    pv.add_argument("--log-file", default="", help="默认 <运行期目录>/serve.log")
+    pv.add_argument("--log-level", default="info",
+                    choices=["debug", "info", "warn", "error"])
+    pv.set_defaults(func=cmd_serve)
+
+    pt = sub.add_parser("status", help="看服务、显存与任务")
+    pt.add_argument("--job", help="只看某个任务号")
+    pt.add_argument("--limit", type=int, default=10)
+    pt.set_defaults(func=cmd_status)
+
+    px = sub.add_parser("stop", help="请服务退出")
+    px.set_defaults(func=cmd_stop)
     return p
 
 

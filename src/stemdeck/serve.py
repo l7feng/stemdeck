@@ -1,0 +1,1372 @@
+# -*- coding: utf-8 -*-
+"""常驻服务：stemdeck serve。
+
+服务端进程刻意不导入 torch —— 模型加载与推理都在 worker 子进程里（见 worker.py）。
+本模块只负责：回环 TCP 监听、令牌握手、JSON 行协议、GPU 串行任务队列、
+进度／状态事件广播、取消（软取消＋超期硬杀进程树）、模型常驻与空闲卸载、结构化日志。
+
+    python -m stemdeck.cli serve --idle-timeout 600
+
+设计要点（对应 Plan S1 与 Implement.md「技术防线」）：
+  * 只监听 127.0.0.1；第一条消息必须是带令牌的 hello，通过后才发会话号；
+  * 任务串行执行（GPU 一次只跑一个），多客户端排队；
+  * 输出先写 out_dir 下的临时目录，成功才移入正式文件名，失败／取消整目录删除，
+    所以输出目录里不会留半成品；
+  * 取消先发软取消给子进程，超过 cancel_grace 仍不停就杀整个进程树；
+  * 模型常驻在子进程里，空载超过 idle_timeout 就关掉子进程，显存随之回落；
+  * 一切失败显式化：模型缺失、子进程崩溃、服务被杀，客户端都拿到可复制的诊断信息。
+"""
+import argparse
+import collections
+import dataclasses
+import hmac
+import json
+import os
+import queue
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from . import catalog, proto, registry
+
+
+class _Deferred(object):
+    """dispatch 的返回值哨兵：应答已登记，稍后由执行线程或 janitor 发出。"""
+
+    def __repr__(self):
+        return "<DEFERRED>"
+
+
+DEFERRED = _Deferred()
+
+
+class WorkerGone(RuntimeError):
+    """推理子进程不在了（退出或被杀）。"""
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, message, traceback_text=None):
+        super().__init__(message)
+        self.traceback_text = traceback_text
+
+
+# -- 配置 ---------------------------------------------------------------
+
+@dataclasses.dataclass
+class ServeConfig:
+    host: str = proto.DEFAULT_HOST
+    port: int = proto.DEFAULT_PORT
+    device: str = "cuda"
+    idle_timeout: float = proto.DEFAULT_IDLE_TIMEOUT
+    cancel_grace: float = proto.DEFAULT_CANCEL_GRACE
+    load_timeout: float = 900.0
+    spawn_timeout: float = 300.0
+    max_queue: int = 32
+    log_file: str = ""
+    log_level: str = "info"
+    token: str = ""
+    worker_argv: list = None      # None → [sys.executable, "-m", "stemdeck.worker"]
+
+
+# -- 结构化日志 ---------------------------------------------------------
+
+class JsonLogger(object):
+    """JSON 行日志：一行一个对象，字段固定 ts/level/event/msg/pid + 附加字段。"""
+
+    LEVELS = {"debug": 10, "info": 20, "warn": 30, "error": 40}
+
+    def __init__(self, stream=None, path=None, level="info"):
+        self.stream = stream if stream is not None else sys.stderr
+        self.path = path
+        self.threshold = self.LEVELS.get(level, 20)
+        self.lock = threading.Lock()
+
+    def log(self, level, event, msg="", **data):
+        if self.LEVELS.get(level, 20) < self.threshold:
+            return
+        rec = {"ts": proto.iso_now(), "level": level, "event": event,
+               "msg": msg, "pid": os.getpid()}
+        for key, val in data.items():
+            if val is not None:
+                rec[key] = val
+        line = json.dumps(rec, ensure_ascii=False, default=str)
+        with self.lock:
+            try:
+                self.stream.write(line + "\n")
+                self.stream.flush()
+            except Exception:
+                pass
+            if self.path:
+                try:
+                    with open(self.path, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                except OSError:
+                    pass
+
+    def debug(self, event, msg="", **data):
+        self.log("debug", event, msg, **data)
+
+    def info(self, event, msg="", **data):
+        self.log("info", event, msg, **data)
+
+    def warn(self, event, msg="", **data):
+        self.log("warn", event, msg, **data)
+
+    def error(self, event, msg="", **data):
+        self.log("error", event, msg, **data)
+
+
+def gpu_info():
+    """读 nvidia-smi（服务端不导入 torch，显存只能从外面看）。"""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=0x08000000 if os.name == "nt" else 0)
+        if out.returncode != 0:
+            return None
+        line = out.stdout.strip().splitlines()[0]
+        name, used, total = [p.strip() for p in line.split(",")]
+        return {"name": name, "used_mib": int(float(used)),
+                "total_mib": int(float(total))}
+    except Exception:
+        return None
+
+
+# -- 会话 ---------------------------------------------------------------
+
+class Session(object):
+    """一个客户端连接。事件与应答都走同一个发送队列，保证顺序。"""
+
+    def __init__(self, sid, sock, addr, logger):
+        self.id = sid
+        self.sock = sock
+        self.addr = addr
+        self.log = logger
+        self.authed = False
+        self.client = ""
+        self.closed = threading.Event()
+        self.outq = queue.Queue(maxsize=4096)
+        self.dropped = 0
+        self._writer = None
+
+    def start(self):
+        self._writer = threading.Thread(target=self._write_loop,
+                                        name="sess-%s" % self.id, daemon=True)
+        self._writer.start()
+
+    def send(self, msg):
+        if self.closed.is_set():
+            return
+        try:
+            self.outq.put_nowait(msg)
+        except queue.Full:
+            self.dropped += 1
+            if self.dropped in (1, 100):
+                self.log.warn("session_event_dropped", session=self.id,
+                              dropped=self.dropped)
+
+    def _write_loop(self):
+        while True:
+            item = self.outq.get()
+            if item is None:
+                break
+            try:
+                self.sock.sendall(proto.encode(item))
+            except (OSError, ValueError) as exc:
+                self.log.warn("session_write_failed", session=self.id, error=str(exc))
+                break
+        self.closed.set()
+
+    def close(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
+        try:
+            self.outq.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._writer is not None:
+            self._writer.join(timeout=2.0)   # 先让队列里的消息发完
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# -- 推理子进程句柄 -----------------------------------------------------
+
+class WorkerHandle(object):
+    def __init__(self, argv, env, logger):
+        self.log = logger
+        self.argv = list(argv)
+        self.env = env
+        self.events = queue.Queue()
+        self.alive = False
+        self.pid = None
+        self.started = 0.0
+        self.model_key = None
+        self.loaded = None
+        self._lock = threading.Lock()
+        self.proc = subprocess.Popen(
+            self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.env,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+            start_new_session=(os.name != "nt"))
+        self.pid = self.proc.pid
+        self.alive = True
+        self.started = time.time()
+        threading.Thread(target=self._pump_stdout, name="worker-out", daemon=True).start()
+        threading.Thread(target=self._pump_stderr, name="worker-err", daemon=True).start()
+
+    def _pump_stdout(self):
+        try:
+            for raw in self.proc.stdout:
+                try:
+                    msg = proto.decode(raw)
+                except proto.ProtocolError:
+                    self.log.warn("worker_stdout_garbage",
+                                  raw=raw[:200].decode("utf-8", "replace"))
+                    continue
+                self.events.put(msg)
+        except Exception as exc:
+            self.log.warn("worker_stdout_error", error=str(exc))
+        finally:
+            self.alive = False
+            self.events.put({"event": "_eof"})
+
+    def _pump_stderr(self):
+        try:
+            for raw in self.proc.stderr:
+                text = raw.decode("utf-8", "replace").rstrip()
+                if text:
+                    self.log.warn("worker_stderr", line=text)
+        except Exception:
+            pass
+
+    def send(self, obj):
+        if self.proc is None:
+            raise WorkerGone("推理子进程已退出")
+        data = proto.encode(obj)
+        with self._lock:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise WorkerGone("写推理子进程失败：%s" % exc)
+
+    def next_event(self, timeout=0.5):
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def exit_code(self):
+        try:
+            return self.proc.poll()
+        except Exception:
+            return None
+
+    def kill_tree(self):
+        """杀掉整个进程树：venv 的 python.exe 会再拉起真正的 python39，只杀父进程会留残留。"""
+        if self.proc is None:
+            return
+        pid = self.pid
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=0x08000000)
+            else:
+                import signal
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except Exception:
+                    self.proc.kill()
+        except Exception as exc:
+            self.log.warn("worker_kill_failed", pid=pid, error=str(exc))
+        try:
+            self.proc.wait(timeout=15)
+        except Exception:
+            pass
+        self.alive = False
+        self._close_pipes()
+
+    def _close_pipes(self):
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def dispose(self):
+        """子进程已死或启动失败时：确保进程树清干净、管道关掉（不留句柄泄漏）。"""
+        if self.proc is None:
+            return
+        if self.exit_code() is None:
+            self.kill_tree()
+        else:
+            self.alive = False
+            self._close_pipes()
+
+    def close(self, grace=5.0):
+        """先请子进程自己退出（释放显存），超期再杀进程树。"""
+        if self.proc is None:
+            return
+        try:
+            self.send({"op": "shutdown"})
+        except WorkerGone:
+            pass
+        try:
+            self.proc.wait(timeout=grace)
+        except Exception:
+            pass
+        if self.exit_code() is None:
+            self.kill_tree()
+        self.alive = False
+        self._close_pipes()
+
+
+# -- 任务 ---------------------------------------------------------------
+
+class Job(object):
+    def __init__(self, job_id, params, session):
+        self.id = job_id
+        self.params = params
+        self.session = session
+        self.state = proto.ST_QUEUED
+        self.created = time.time()
+        self.started = 0.0
+        self.finished = 0.0
+        self.progress_done = 0
+        self.progress_total = 0
+        self.eta = None
+        self.outputs = []
+        self.warnings = []
+        self.error = {}
+        self.timing = {}
+        self.note = ""
+        self.cancel_requested = False
+        self.hard_killed = False
+        self.tmp_dir = ""
+        self.done_event = threading.Event()
+        self.cancel_timer = None
+
+    def to_dict(self):
+        total = self.progress_total
+        return {
+            "id": self.id,
+            "state": self.state,
+            "params": dict(self.params),
+            "session": self.session,
+            "client": self.params.get("client", ""),
+            "project_id": self.params.get("project_id", ""),
+            "progress": {
+                "done": self.progress_done,
+                "total": total,
+                "percent": round(100.0 * self.progress_done / total, 1) if total else 0.0,
+                "eta": self.eta,
+            },
+            "outputs": list(self.outputs),
+            "warnings": list(self.warnings),
+            "error": dict(self.error) if self.error else None,
+            "timing": dict(self.timing),
+            "note": self.note,
+            "cancel_requested": self.cancel_requested,
+            "hard_killed": self.hard_killed,
+            "created": proto.iso_now(self.created),
+            "started": proto.iso_now(self.started) if self.started else None,
+            "finished": proto.iso_now(self.finished) if self.finished else None,
+        }
+
+
+# -- 服务核心 -----------------------------------------------------------
+
+class Service(object):
+    """协议处理 + 任务队列 + 模型常驻。不含 socket 监听（见 Server）。"""
+
+    def __init__(self, cfg, logger):
+        self.cfg = cfg
+        self.log = logger
+        self.token = cfg.token or proto.new_token()
+        self.started = time.time()
+        self.sessions = {}
+        self.sessions_lock = threading.Lock()
+        self.jobs = {}
+        self.jobs_lock = threading.Lock()
+        self.pending = collections.deque()
+        self.queue_cv = threading.Condition()
+        self.stopping = threading.Event()
+        self.worker = None
+        self.worker_lock = threading.RLock()
+        self.op_lock = threading.Lock()
+        self.busy_job = None
+        self.last_used = 0.0
+        self.env_info = {}
+        self.threads = []
+        self.waiters = {}            # job_id → [等待回包的登记项]
+        self.waiters_lock = threading.Lock()
+
+    # -- 生命周期 -------------------------------------------------------
+    def start(self):
+        self.sweep_inflight()          # 清掉上次被强杀留下的临时目录
+        for target, name in ((self._run_loop, "job-runner"),
+                             (self._janitor_loop, "janitor")):
+            th = threading.Thread(target=target, name=name, daemon=True)
+            th.start()
+            self.threads.append(th)
+
+    def stop(self):
+        if self.stopping.is_set():
+            return
+        self.stopping.set()
+        with self.queue_cv:
+            self.queue_cv.notify_all()
+        while self.pending:
+            job = self.pending.popleft()
+            self._finish(job, proto.ST_CANCELLED, note="服务关闭，排队中的任务未执行")
+        job = self.busy_job
+        if job is not None and not job.done_event.is_set():
+            job.cancel_requested = True
+            self.log.warn("stop_kill_running_job", job_id=job.id)
+            with self.worker_lock:
+                worker = self.worker
+            if worker is not None:
+                worker.kill_tree()
+        self._unload_worker("shutdown")
+        for th in self.threads:
+            th.join(timeout=10)
+        self._abort_waiters()
+
+    def _abort_waiters(self):
+        """停机时把还挂着的等待登记回成 pending，客户端不会一直等。"""
+        with self.waiters_lock:
+            entries = [e for lst in self.waiters.values() for e in lst]
+            self.waiters.clear()
+        for entry in entries:
+            sess = entry["session"]
+            if sess is None or sess.closed.is_set():
+                continue
+            sess.send(proto.make_response(entry["req_id"],
+                                          {"job": entry["job"].to_dict(),
+                                           "pending": True}))
+
+    # -- 广播 -----------------------------------------------------------
+    def broadcast(self, msg):
+        with self.sessions_lock:
+            sessions = list(self.sessions.values())
+        for sess in sessions:
+            sess.send(msg)
+
+    # -- 请求分发 -------------------------------------------------------
+    def dispatch(self, op, params, session, req_id=None):
+        if op == proto.OP_PING:
+            return {"pong": True, "time": proto.iso_now(), "pid": os.getpid()}
+        if op == proto.OP_MODELS:
+            return {"models": catalog.describe(), "device": self.cfg.device,
+                    "env": self.env_info}
+        if op == proto.OP_SUBMIT:
+            return self._submit(params, session)
+        if op == proto.OP_STATUS:
+            job_id = params.get("job_id")
+            if job_id:
+                return {"job": self._get_job(job_id).to_dict()}
+            return self.status()
+        if op == proto.OP_JOBS:
+            return self._list_jobs(params)
+        if op == proto.OP_CANCEL:
+            return self._cancel(params.get("job_id"))
+        if op == proto.OP_WAIT:
+            return self.wait_job(params.get("job_id"), session,
+                                 params.get("timeout"), req_id)
+        if op == proto.OP_SHUTDOWN:
+            # 只回执；真正的停机由连接线程在回包之后触发（见 Server._handle）。
+            self.log.info("shutdown_requested", session=session.id,
+                          client=session.client or None)
+            return {"bye": True, "pid": os.getpid()}
+        raise proto.ProtocolError(proto.ERR_UNKNOWN_OP, "未知操作：%r" % op,
+                                  "支持：%s" % "、".join(proto.CLIENT_OPS))
+
+    def status(self):
+        with self.worker_lock:
+            worker = self.worker
+        loaded = (worker.loaded or {}) if worker else {}
+        return {
+            "pid": os.getpid(),
+            "protocol": proto.PROTOCOL_VERSION,
+            "started": proto.iso_now(self.started),
+            "uptime": round(time.time() - self.started, 1),
+            "device": self.cfg.device,
+            "idle_timeout": self.cfg.idle_timeout,
+            "cancel_grace": self.cfg.cancel_grace,
+            "worker": {
+                "running": bool(worker and worker.alive),
+                "pid": worker.pid if worker else None,
+                "model": loaded.get("model_id"),
+                "device": loaded.get("device"),
+                "sample_rate": loaded.get("sample_rate"),
+                "busy": self.busy_job is not None,
+                "idle_seconds": round(time.time() - self.last_used, 1)
+                if self.last_used else None,
+                "uptime": round(time.time() - worker.started, 1) if worker else None,
+            },
+            "queue": {
+                "pending": [j.id for j in list(self.pending)],
+                "running": self.busy_job.id if self.busy_job else None,
+            },
+            "jobs": len(self.jobs),
+            "gpu": gpu_info(),
+            "env": self.env_info,
+        }
+
+    def _list_jobs(self, params):
+        project = params.get("project_id")
+        limit = int(params.get("limit") or 50)
+        with self.jobs_lock:
+            jobs = list(self.jobs.values())
+        if project:
+            jobs = [j for j in jobs if j.params.get("project_id") == project]
+        jobs.sort(key=lambda j: j.created, reverse=True)
+        return {"jobs": [j.to_dict() for j in jobs[:limit]]}
+
+    def _get_job(self, job_id):
+        if not job_id:
+            raise proto.ProtocolError(proto.ERR_BAD_PARAMS, "缺少 job_id")
+        with self.jobs_lock:
+            job = self.jobs.get(job_id)
+        if job is None:
+            raise proto.ProtocolError(proto.ERR_JOB_NOT_FOUND, "没有这个任务：%s" % job_id,
+                                      "服务重启后旧任务号失效")
+        return job
+
+    def _submit(self, params, session):
+        params = dict(params or {})
+        params.setdefault("device", self.cfg.device)
+        job_params = proto.normalize_job(params)      # 校验失败抛 ProtocolError
+        missing = registry.check(job_params["model_id"])
+        if missing:
+            raise proto.ProtocolError(
+                proto.ERR_MODEL_UNAVAILABLE,
+                "模型不可用：" + "；".join(missing),
+                "models.json 登记的是本机绝对路径，换机或挪动后要改这里")
+
+        job = Job(proto.new_id("job"), job_params, session.id if session else "")
+        with self.queue_cv:
+            if len(self.pending) >= self.cfg.max_queue:
+                raise proto.ProtocolError(
+                    proto.ERR_QUEUE_FULL,
+                    "排队已满（%d 个），稍后再提交" % self.cfg.max_queue)
+            with self.jobs_lock:
+                self.jobs[job.id] = job
+            self.pending.append(job)
+            position = len(self.pending)
+            self.queue_cv.notify()
+        self.log.info("job_submitted", job_id=job.id, model=job_params["model_id"],
+                      client=job_params.get("client"), project=job_params.get("project_id"),
+                      input=job_params["input"], out_dir=job_params["out_dir"],
+                      position=position)
+        self.broadcast(proto.make_event(proto.EV_STATE, job.id,
+                                        {"state": job.state, "job": job.to_dict()}))
+        return {"job_id": job.id, "state": job.state, "position": position,
+                "job": job.to_dict()}
+
+    def _cancel(self, job_id):
+        job = self._get_job(job_id)
+        if job.state in proto.TERMINAL_STATES:
+            return {"job": job.to_dict(), "already_finished": True}
+        job.cancel_requested = True
+        if job.state == proto.ST_QUEUED:
+            with self.queue_cv:
+                try:
+                    self.pending.remove(job)
+                except ValueError:
+                    pass
+            self.log.info("job_cancel_queued", job_id=job.id)
+            self._finish(job, proto.ST_CANCELLED, note="排队中取消，未执行")
+            return {"job": job.to_dict(), "cancelled": True}
+
+        self.log.info("job_cancel_requested", job_id=job.id,
+                      grace=self.cfg.cancel_grace)
+        self._soft_cancel(job)
+        timer = threading.Timer(self.cfg.cancel_grace, self._hard_cancel, args=(job,))
+        timer.daemon = True
+        job.cancel_timer = timer
+        timer.start()
+        self.broadcast(proto.make_event(proto.EV_STATE, job.id,
+                                        {"state": job.state, "job": job.to_dict()}))
+        return {"job": job.to_dict(), "cancel_requested": True,
+                "grace": self.cfg.cancel_grace}
+
+    def _soft_cancel(self, job):
+        with self.worker_lock:
+            worker = self.worker
+        if worker is None:
+            return
+        try:
+            worker.send({"op": "cancel", "job_id": job.id})
+        except WorkerGone:
+            pass
+
+    def _hard_cancel(self, job):
+        if job.done_event.is_set():
+            return
+        job.hard_killed = True
+        self.log.warn("job_cancel_hard_kill", job_id=job.id,
+                      note="软取消超期，杀掉推理子进程树")
+        with self.worker_lock:
+            worker = self.worker
+        if worker is not None:
+            worker.kill_tree()
+        self.broadcast(proto.make_event(proto.EV_LOG, job.id,
+                                        {"event": "hard_kill",
+                                         "message": "软取消超期，已强制终止推理子进程"}))
+
+    def wait_job(self, job_id, session=None, timeout=None, req_id=None):
+        """等任务到终态。
+
+        不能在连接线程里阻塞等待：同一条连接还要能发 cancel / status / ping。
+        所以任务没结束时不立刻回包，而是登记等待；任务结束时由执行线程回包
+        （见 _finish → _flush_waiters），超时由 janitor 回 pending。
+        返回 DEFERRED 表示「应答已登记，稍后发出」。
+        """
+        job = self._get_job(job_id)
+        if job.done_event.is_set():
+            return {"job": job.to_dict(), "pending": False}
+        if session is None or req_id is None:
+            # 内部调用（没有可回包的会话）：退回轮询
+            deadline = (time.time() + float(timeout)) if timeout else None
+            while not job.done_event.is_set():
+                if self.stopping.is_set():
+                    break
+                if deadline and time.time() > deadline:
+                    return {"job": job.to_dict(), "pending": True}
+                job.done_event.wait(0.25)
+            return {"job": job.to_dict(), "pending": not job.done_event.is_set()}
+
+        entry = {"session": session, "req_id": req_id, "job": job,
+                 "deadline": (time.time() + float(timeout)) if timeout else None}
+        with self.waiters_lock:
+            self.waiters.setdefault(job.id, []).append(entry)
+        self.log.info("job_wait_registered", job_id=job.id, session=session.id,
+                      timeout=timeout)
+        return DEFERRED
+
+    def _flush_waiters(self, job):
+        with self.waiters_lock:
+            entries = self.waiters.pop(job.id, [])
+        for entry in entries:
+            sess = entry["session"]
+            if sess is None or sess.closed.is_set():
+                continue
+            sess.send(proto.make_response(entry["req_id"],
+                                          {"job": job.to_dict(), "pending": False}))
+
+    def drop_waiters(self, session):
+        """连接断开时清掉它登记的等待，避免任务结束后往死连接回包。"""
+        with self.waiters_lock:
+            for jid in list(self.waiters):
+                keep = [e for e in self.waiters[jid] if e["session"] is not session]
+                if keep:
+                    self.waiters[jid] = keep
+                else:
+                    self.waiters.pop(jid, None)
+
+    def _expire_waiters(self):
+        now = time.time()
+        expired = []
+        with self.waiters_lock:
+            for jid in list(self.waiters):
+                keep = []
+                for entry in self.waiters[jid]:
+                    if entry["deadline"] and now > entry["deadline"]:
+                        expired.append(entry)
+                    else:
+                        keep.append(entry)
+                if keep:
+                    self.waiters[jid] = keep
+                else:
+                    self.waiters.pop(jid, None)
+        for entry in expired:
+            sess = entry["session"]
+            if sess is None or sess.closed.is_set():
+                continue
+            sess.send(proto.make_response(entry["req_id"],
+                                          {"job": entry["job"].to_dict(),
+                                           "pending": True}))
+
+    # -- 队列执行 -------------------------------------------------------
+    def _run_loop(self):
+        while not self.stopping.is_set():
+            with self.queue_cv:
+                while not self.pending and not self.stopping.is_set():
+                    self.queue_cv.wait(0.5)
+                if self.stopping.is_set():
+                    return
+                job = self.pending.popleft()
+            try:
+                self._execute(job)
+            except Exception as exc:      # 兜底：执行线程绝不能死
+                self.log.error("runner_crash", job_id=job.id, error=str(exc),
+                               traceback=traceback.format_exc())
+                if not job.done_event.is_set():
+                    self._finish(job, proto.ST_FAILED, error={
+                        "code": proto.ERR_INTERNAL,
+                        "message": "%s: %s" % (type(exc).__name__, exc)})
+
+    def _execute(self, job):
+        self.busy_job = job
+        job.started = time.time()
+        self.last_used = job.started
+        try:
+            self._set_state(job, proto.ST_LOADING)
+            missing = registry.check(job.params["model_id"])
+            if missing:
+                self._finish(job, proto.ST_FAILED, error={
+                    "code": proto.ERR_MODEL_UNAVAILABLE,
+                    "message": "模型不可用：" + "；".join(missing),
+                    "hint": "models.json 登记的是本机绝对路径"})
+                return
+            worker = self._ensure_worker(job.params["model_id"],
+                                         job.params["device"], job)
+            if worker is None:
+                return
+
+            self._set_state(job, proto.ST_RUNNING)
+            out_dir = job.params["out_dir"]
+            os.makedirs(out_dir, exist_ok=True)
+            # 临时目录由 worker 在真正开始写文件时才建：任务在加载/推理阶段被强杀时，
+            # 输出目录里不会留下一个空的 .stemdeck_tmp_*。同时登记到 inflight.json，
+            # 万一服务在写文件途中被强杀，下次启动会把残留目录清掉。
+            job.tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_%s" % job.id)
+            self._inflight_add(job.tmp_dir)
+            worker.send({"op": "run", "job": {
+                "job_id": job.id,
+                "input": job.params["input"],
+                "out_dir": out_dir,
+                "tmp_dir": job.tmp_dir,
+                "model_id": job.params["model_id"],
+                "device": job.params["device"],
+                "tracks": job.params["tracks"],
+                "overwrite": job.params["overwrite"],
+            }})
+            self._pump_job(job, worker)
+        except WorkerGone as exc:
+            self._worker_gone(job, exc)
+        except Exception as exc:
+            self.log.error("job_exception", job_id=job.id, error=str(exc),
+                           traceback=traceback.format_exc())
+            self._finish(job, proto.ST_FAILED, error={
+                "code": proto.ERR_INTERNAL,
+                "message": "%s: %s" % (type(exc).__name__, exc),
+                "traceback": traceback.format_exc()})
+        finally:
+            self._cancel_timer(job)
+            self.busy_job = None
+            self.last_used = time.time()
+
+    def _cancel_timer(self, job):
+        if job.cancel_timer is not None:
+            job.cancel_timer.cancel()
+            job.cancel_timer = None
+
+    def _set_state(self, job, state):
+        with self.jobs_lock:
+            job.state = state
+        self.log.info("job_state", job_id=job.id, state=state)
+        self.broadcast(proto.make_event(proto.EV_STATE, job.id, {"state": state}))
+
+    def _finish(self, job, state, error=None, timing=None, note=""):
+        with self.jobs_lock:
+            job.state = state
+            job.finished = time.time()
+            if error:
+                job.error = error
+            if timing:
+                job.timing.update(timing)
+            if note:
+                job.note = note
+        self._cancel_timer(job)
+        self._cleanup_tmp(job)
+        job.done_event.set()
+        self.log.info("job_%s" % state, job_id=job.id,
+                      model=job.params.get("model_id"),
+                      client=job.params.get("client"),
+                      seconds=round(job.finished - job.started, 2) if job.started else 0,
+                      outputs=[o["name"] for o in job.outputs] or None,
+                      error=(error or {}).get("message"), note=note or None)
+        self.broadcast(proto.make_event(proto.EV_STATE, job.id,
+                                        {"state": state, "job": job.to_dict()}))
+        self._flush_waiters(job)
+
+    def _cleanup_tmp(self, job):
+        if job.tmp_dir and os.path.isdir(job.tmp_dir):
+            shutil.rmtree(job.tmp_dir, ignore_errors=True)
+        if job.tmp_dir:
+            self._inflight_remove(job.tmp_dir)
+        job.tmp_dir = ""
+
+    # -- 临时目录登记（服务被强杀后不留半成品） ---------------------------
+    def _inflight_path(self):
+        return os.path.join(proto.runtime_dir(), "inflight.json")
+
+    def _inflight_read(self):
+        try:
+            with open(self._inflight_path(), "r", encoding="utf-8") as fh:
+                rows = json.load(fh)
+        except (OSError, ValueError):
+            return []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def _inflight_write(self, rows):
+        path = self._inflight_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(rows, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass          # 登记只是兜底，写不进去不影响任务
+
+    def _inflight_add(self, tmp_dir):
+        rows = [r for r in self._inflight_read() if r.get("tmp_dir") != tmp_dir]
+        rows.append({"pid": os.getpid(), "tmp_dir": tmp_dir,
+                     "at": proto.iso_now()})
+        self._inflight_write(rows)
+
+    def _inflight_remove(self, tmp_dir):
+        rows = [r for r in self._inflight_read() if r.get("tmp_dir") != tmp_dir]
+        self._inflight_write(rows)
+
+    def sweep_inflight(self):
+        """启动时清掉上一次被强杀留下的临时目录。
+
+        只清「登记过的、且登记它的服务进程已经不在」的目录——别的服务还在用的不动。
+        """
+        rows = self._inflight_read()
+        removed = []
+        keep = []
+        for row in rows:
+            tmp_dir = row.get("tmp_dir")
+            pid = row.get("pid")
+            if not tmp_dir or pid == os.getpid():
+                continue
+            if pid and proto.is_pid_alive(pid):
+                keep.append(row)          # 另一个服务还在用，别动
+                continue
+            if os.path.isdir(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                removed.append(tmp_dir)
+        self._inflight_write(keep)
+        if removed:
+            self.log.warn("inflight_swept", removed=removed)
+        return removed
+
+    def _commit_outputs(self, job, ev):
+        out_dir = job.params["out_dir"]
+        base = os.path.splitext(os.path.basename(job.params["input"]))[0]
+        outputs = []
+        for item in ev.get("outputs", []):
+            src = item.get("tmp")
+            if not src or not os.path.isfile(src):
+                raise RuntimeError("子进程报告的输出文件不存在：%r" % src)
+            name = item.get("name") or proto.final_name(
+                out_dir, base, item["key"], job.params["overwrite"])
+            final = os.path.join(out_dir, name)
+            if os.path.exists(final) and not job.params["overwrite"]:
+                name = proto.final_name(out_dir, base, item["key"], False)
+                final = os.path.join(out_dir, name)
+            os.replace(src, final)     # 临时目录在 out_dir 内，同卷改名
+            outputs.append({
+                "key": item["key"], "name": name, "path": final,
+                "seconds": item.get("seconds"), "peak": item.get("peak"),
+                "sha256": item.get("sha256"),
+            })
+        job.outputs = outputs
+        self._finish(job, proto.ST_DONE, timing=ev.get("timing"))
+
+    # -- 子进程管理 -----------------------------------------------------
+    def _spawn_worker(self):
+        argv = list(self.cfg.worker_argv or
+                    [sys.executable, "-m", "stemdeck.worker"])
+        env = dict(os.environ)
+        src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"]
+                                   if env.get("PYTHONPATH") else "")
+        env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("STEMDECK_RUNTIME_DIR", proto.runtime_dir())
+        worker = WorkerHandle(argv, env, self.log)
+        try:
+            self._wait_worker(worker, lambda m: m.get("event") == "ready",
+                              self.cfg.spawn_timeout, "子进程启动")
+            req_id = proto.new_id("info")
+            worker.send({"op": "info", "id": req_id})
+            ev = self._wait_worker(
+                worker,
+                lambda m: m.get("event") in ("info", "error") and m.get("req") == req_id,
+                60.0, "环境信息")
+            if ev.get("event") == "error":
+                raise WorkerError(ev.get("message", "子进程环境探测失败"),
+                                  ev.get("traceback"))
+        except Exception:
+            worker.dispose()        # 启动失败也不能留进程和管道
+            raise
+        self.env_info = ev.get("data") or {}
+        self.log.info("worker_started", worker_pid=worker.pid, env=self.env_info)
+        return worker
+
+    def _wait_worker(self, worker, predicate, timeout, what):
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise WorkerError("%s 超时（%.0f s）" % (what, timeout))
+            ev = worker.next_event(timeout=min(0.5, remaining))
+            if ev is None:
+                if not worker.alive:
+                    raise WorkerGone("%s 期间推理子进程退出（退出码 %s）"
+                                     % (what, worker.exit_code()))
+                continue
+            if ev.get("event") == "_eof":
+                raise WorkerGone("%s 期间推理子进程退出（退出码 %s）"
+                                 % (what, worker.exit_code()))
+            if predicate(ev):
+                return ev
+            self.log.debug("worker_event_ignored", event=ev.get("event"))
+
+    def _ensure_worker(self, model_id, device, job):
+        """保证有一个活着、且已加载 (model_id, device) 的子进程。失败时已把任务标为失败。"""
+        key = (model_id, device)
+        with self.op_lock:
+            worker = self.worker
+            if worker is not None and not worker.alive:
+                self.log.warn("worker_dead_detected", worker_pid=worker.pid,
+                              exit_code=worker.exit_code())
+                self._drop_worker(worker)
+                worker = None
+            if worker is None:
+                try:
+                    worker = self._spawn_worker()
+                except WorkerGone as exc:
+                    self._fail_worker(job, exc)
+                    return None
+                except WorkerError as exc:
+                    self._fail_worker(job, exc)
+                    return None
+                except Exception as exc:
+                    self._fail_worker(job, exc)
+                    return None
+                self.worker = worker
+
+            if worker.model_key != key:
+                req_id = proto.new_id("load")
+                t0 = time.time()
+                try:
+                    worker.send({"op": "load", "id": req_id, "model_id": model_id,
+                                 "device": device})
+                    ev = self._wait_worker(
+                        worker,
+                        lambda m: m.get("event") in ("loaded", "error")
+                        and m.get("req") == req_id,
+                        self.cfg.load_timeout, "加载模型 %s" % model_id)
+                except WorkerGone as exc:
+                    self._drop_worker(worker)
+                    self._fail_worker(job, exc)
+                    return None
+                except WorkerError as exc:
+                    self._fail_worker(job, exc)
+                    return None
+                if ev.get("event") == "error":
+                    self._fail_worker(job, WorkerError(ev.get("message", "加载失败"),
+                                                       ev.get("traceback")))
+                    return None
+                worker.model_key = key
+                worker.loaded = {"model_id": model_id, "device": ev.get("device"),
+                                 "sample_rate": ev.get("sample_rate")}
+                self.log.info("model_loaded", job_id=job.id, model=model_id,
+                              device=ev.get("device"), cached=ev.get("cached"),
+                              seconds=round(time.time() - t0, 2))
+                if device == "cuda" and ev.get("device") != "cuda":
+                    job.warnings.append("请求 cuda，但实际在 %s 上推理" % ev.get("device"))
+                    self.broadcast(proto.make_event(
+                        proto.EV_WARNING, job.id,
+                        {"message": job.warnings[-1]}))
+            else:
+                # 模型常驻：worker 里已经是这个模型，直接跑，不重新加载（省掉加载时间与显存抖动）
+                self.log.info("model_resident", job_id=job.id, model=model_id,
+                              device=device,
+                              sample_rate=(worker.loaded or {}).get("sample_rate"))
+            return worker
+
+    def _fail_worker(self, job, exc):
+        detail = getattr(exc, "traceback_text", None)
+        self.log.error("worker_failed", job_id=job.id, error=str(exc),
+                       traceback=detail)
+        if job.cancel_requested:
+            self._finish(job, proto.ST_CANCELLED,
+                         note="已强制终止推理子进程" if job.hard_killed else "已取消")
+            return
+        self._finish(job, proto.ST_FAILED, error={
+            "code": proto.ERR_WORKER_DIED if isinstance(exc, WorkerGone)
+            else proto.ERR_INTERNAL,
+            "message": str(exc),
+            "hint": "服务日志里有子进程 stderr；本机 cuFFT 在 CUDA 上会硬崩，"
+                    "可先用 device=cpu 复现",
+            "traceback": detail,
+        })
+
+    def _drop_worker(self, worker):
+        with self.worker_lock:
+            if self.worker is worker:
+                self.worker = None
+        worker.kill_tree()
+
+    def _worker_gone(self, job, exc):
+        with self.worker_lock:
+            worker = self.worker
+            if worker is not None and not worker.alive:
+                self.worker = None
+        code = worker.exit_code() if worker else None
+        if worker is not None and not worker.alive:
+            worker.dispose()        # 死了也要关管道，别留句柄
+        self.log.error("worker_gone", job_id=job.id, exit_code=code, error=str(exc))
+        if job.cancel_requested:
+            self._finish(job, proto.ST_CANCELLED,
+                         note="已强制终止推理子进程" if job.hard_killed else "已取消")
+        else:
+            self._finish(job, proto.ST_FAILED, error={
+                "code": proto.ERR_WORKER_DIED,
+                "message": "推理子进程异常退出（退出码 %s）：%s" % (code, exc),
+                "hint": "本机 cuFFT 在 CUDA 上会硬崩（0xC0000005）；"
+                        "先看服务日志里的 worker_stderr，再试 device=cpu 复现",
+            })
+
+    def _pump_job(self, job, worker):
+        while True:
+            ev = worker.next_event(timeout=0.5)
+            if ev is None:
+                if not worker.alive:
+                    raise WorkerGone("推理子进程已退出（退出码 %s）"
+                                     % worker.exit_code())
+                continue
+            etype = ev.get("event")
+            if etype == "_eof":
+                raise WorkerGone("推理子进程已退出（退出码 %s）" % worker.exit_code())
+            if etype == "progress":
+                self._on_progress(job, ev)
+            elif etype == "stage":
+                stage = ev.get("stage")
+                if stage == "writing":
+                    self._set_state(job, proto.ST_WRITING)
+                else:
+                    self.broadcast(proto.make_event(proto.EV_STAGE, job.id,
+                                                    {"stage": stage}))
+            elif etype == "input":
+                job.timing["duration"] = ev.get("duration")
+                job.timing["sample_rate"] = ev.get("sample_rate")
+                self.broadcast(proto.make_event(proto.EV_STAGE, job.id, {
+                    "stage": "separating", "duration": ev.get("duration"),
+                    "sample_rate": ev.get("sample_rate")}))
+            elif etype == "warning":
+                job.warnings.append(ev.get("message", ""))
+                self.broadcast(proto.make_event(proto.EV_WARNING, job.id,
+                                                {"message": ev.get("message", "")}))
+            elif etype == "result":
+                self._commit_outputs(job, ev)
+                return
+            elif etype == "cancelled":
+                self._finish(job, proto.ST_CANCELLED, note="已取消")
+                return
+            elif etype == "error":
+                self._finish(job, proto.ST_FAILED, error={
+                    "code": proto.ERR_INTERNAL,
+                    "message": ev.get("message", "子进程报错"),
+                    "traceback": ev.get("traceback"),
+                    "hint": "完整栈在服务日志里",
+                })
+                return
+            else:
+                self.log.debug("worker_event_ignored", event=etype)
+
+    def _on_progress(self, job, ev):
+        done = int(ev.get("done") or 0)
+        total = int(ev.get("total") or 0)
+        with self.jobs_lock:
+            job.progress_done, job.progress_total = done, total
+            elapsed = time.time() - (job.started or job.created)
+            job.eta = round(elapsed * (total - done) / done, 1) if done else None
+            eta = job.eta
+        self.broadcast(proto.make_event(proto.EV_PROGRESS, job.id, {
+            "done": done, "total": total,
+            "percent": round(100.0 * done / total, 1) if total else 0.0,
+            "eta": eta}))
+
+    # -- 空闲卸载 -------------------------------------------------------
+    def _janitor_loop(self):
+        while not self.stopping.wait(1.0):
+            try:
+                self._expire_waiters()
+                self._maybe_unload()
+            except Exception as exc:
+                self.log.error("janitor_error", error=str(exc))
+
+    def _maybe_unload(self):
+        if self.cfg.idle_timeout <= 0:
+            return
+        with self.worker_lock:
+            worker = self.worker
+            if worker is None or self.busy_job is not None:
+                return
+            idle = time.time() - self.last_used
+            if idle < self.cfg.idle_timeout:
+                return
+        self._unload_worker("idle", idle_seconds=idle)
+
+    def _unload_worker(self, reason, idle_seconds=None):
+        if not self.op_lock.acquire(timeout=15):
+            self.log.warn("unload_skipped_busy", reason=reason)
+            return False
+        try:
+            with self.worker_lock:
+                worker = self.worker
+                self.worker = None
+            if worker is None:
+                return False
+            self.log.info("model_unload_begin", reason=reason, worker_pid=worker.pid,
+                          idle_seconds=round(idle_seconds, 1) if idle_seconds else None)
+            worker.close()
+            gpu = gpu_info()
+            self.log.info("model_unloaded", reason=reason, worker_pid=worker.pid,
+                          gpu=gpu)
+            self.broadcast(proto.make_event(proto.EV_LOG, None, {
+                "event": "model_unloaded", "reason": reason, "gpu": gpu}))
+            return True
+        finally:
+            self.op_lock.release()
+
+
+# -- socket 服务 --------------------------------------------------------
+
+class Server(object):
+    def __init__(self, cfg=None, logger=None):
+        self.cfg = cfg or ServeConfig()
+        self.log = logger or JsonLogger(
+            path=self.cfg.log_file or os.path.join(proto.runtime_dir(), "serve.log"),
+            level=self.cfg.log_level)
+        self.service = Service(self.cfg, self.log)
+        self.sock = None
+        self.port = None
+        self._stop = threading.Event()
+        # shutdown 请求只置这个标志；真正的停机由 serve_forever 的主线程做。
+        # （早先把 stop() 丢进守护线程，主线程一返回解释器就退出，
+        #   守护线程还没删 serve.json 就被干掉——服务「停了但发现文件还在」。）
+        self._shutdown_requested = threading.Event()
+
+    def start(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((self.cfg.host, self.cfg.port))
+        self.sock.listen(16)
+        self.sock.settimeout(1.0)
+        self.port = self.sock.getsockname()[1]
+        self.service.start()
+        info = {
+            "version": proto.PROTOCOL_VERSION,
+            "host": self.cfg.host,
+            "port": self.port,
+            "pid": os.getpid(),
+            "token": self.service.token,
+            "started": proto.iso_now(),
+            "runtime_dir": proto.runtime_dir(),
+        }
+        path = proto.write_serve_info(info)
+        self.log.info("serve_listening", host=self.cfg.host, port=self.port,
+                      serve_file=path, device=self.cfg.device,
+                      idle_timeout=self.cfg.idle_timeout,
+                      cancel_grace=self.cfg.cancel_grace)
+        return info
+
+    def serve_forever(self):
+        if self.sock is None:
+            self.start()
+        try:
+            while not self._stop.is_set() and not self._shutdown_requested.is_set():
+                try:
+                    conn, addr = self.sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle, args=(conn, addr),
+                                 name="conn", daemon=True).start()
+        finally:
+            self.stop()
+
+    def stop(self):
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except OSError:
+            pass
+        try:
+            self.service.stop()
+        finally:
+            proto.remove_serve_info()
+            self.log.info("serve_stopped")
+
+    # -- 连接处理 -------------------------------------------------------
+    def _handle(self, conn, addr):
+        peer = addr[0] if addr else ""
+        if not (peer.startswith("127.") or peer in ("::1", "localhost")):
+            self.log.warn("reject_non_loopback", peer=peer)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+
+        sess = Session(proto.new_id("sess"), conn, addr, self.log)
+        with self.service.sessions_lock:
+            self.service.sessions[sess.id] = sess
+        sess.start()
+        self.log.info("conn_open", session=sess.id, peer=peer)
+        reader = None
+        try:
+            reader = conn.makefile("rb")
+            while not sess.closed.is_set():
+                line = reader.readline(proto.MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > proto.MAX_LINE:
+                    sess.send(proto.make_error(None, proto.ERR_BAD_REQUEST,
+                                               "单行超过 %d 字节上限" % proto.MAX_LINE))
+                    break
+                try:
+                    req = proto.decode(line)
+                    proto.check_version(req)
+                except proto.ProtocolError as exc:
+                    sess.send(proto.make_error(None, exc.code, exc.message, exc.hint))
+                    continue
+
+                req_id = req.get("id")
+                op = req.get("op")
+                if not sess.authed:
+                    if not self._do_hello(sess, req, op):
+                        break
+                    continue
+                if req.get("session") != sess.id:
+                    sess.send(proto.make_error(
+                        req_id, proto.ERR_UNAUTHORIZED, "会话号不符，连接已关闭",
+                        "重新连接并握手"))
+                    break
+                try:
+                    result = self.service.dispatch(op, req.get("params") or {},
+                                                   sess, req_id)
+                except proto.ProtocolError as exc:
+                    sess.send(proto.make_error(req_id, exc.code, exc.message, exc.hint))
+                    continue
+                except Exception as exc:
+                    self.log.error("dispatch_error", session=sess.id, op=op,
+                                   error=str(exc), traceback=traceback.format_exc())
+                    sess.send(proto.make_error(req_id, proto.ERR_INTERNAL,
+                                               "%s: %s" % (type(exc).__name__, exc)))
+                    continue
+                if result is DEFERRED:
+                    continue           # 应答稍后由执行线程 / janitor 发出
+                sess.send(proto.make_response(req_id, result))
+                if op == proto.OP_SHUTDOWN:
+                    # 只请求停机：回包已经发出，主循环在 1 s 内退出并由主线程完整收尾
+                    # （清队列、关 worker、删 serve.json、打 serve_stopped）。
+                    self._shutdown_requested.set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+            sess.close()
+            self.service.drop_waiters(sess)
+            with self.service.sessions_lock:
+                self.service.sessions.pop(sess.id, None)
+            self.log.info("conn_close", session=sess.id)
+
+    def _do_hello(self, sess, req, op):
+        """握手。成功返回 True；失败已回错误并要求断开连接。"""
+        req_id = req.get("id")
+        if op != proto.OP_HELLO:
+            sess.send(proto.make_error(
+                req_id, proto.ERR_UNAUTHORIZED, "尚未握手，第一条必须是 hello",
+                "先读 %s 里的 token 再发 hello" % proto.serve_file()))
+            return False
+        params = req.get("params") or {}
+        token = req.get("token") or params.get("token") or ""
+        if not hmac.compare_digest(str(token).encode("utf-8"),
+                                   self.service.token.encode("utf-8")):
+            self.log.warn("hello_bad_token", session=sess.id)
+            sess.send(proto.make_error(
+                req_id, proto.ERR_UNAUTHORIZED, "令牌不正确，连接已关闭",
+                "令牌在 %s；服务重启后会变，不做静默重试" % proto.serve_file()))
+            return False
+        sess.authed = True
+        sess.client = str(params.get("client") or "")[:64]
+        self.log.info("hello_ok", session=sess.id, client=sess.client or None)
+        sess.send(proto.make_response(req_id, {
+            "session": sess.id,
+            "protocol": proto.PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "device": self.cfg.device,
+            "idle_timeout": self.cfg.idle_timeout,
+            "env": self.service.env_info,
+        }))
+        return True
+
+
+# -- 入口 ---------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="stemdeck serve", description="分轨台常驻服务")
+    p.add_argument("--host", default=proto.DEFAULT_HOST, help="只监听回环地址")
+    p.add_argument("--port", type=int, default=proto.DEFAULT_PORT,
+                   help="0＝自动挑空闲端口（实际端口写进 serve.json）")
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
+                   help="任务未指定 device 时的默认值")
+    p.add_argument("--idle-timeout", type=float, default=proto.DEFAULT_IDLE_TIMEOUT,
+                   help="空载多少秒后卸载模型（显存回落）；0＝不卸载")
+    p.add_argument("--cancel-grace", type=float, default=proto.DEFAULT_CANCEL_GRACE,
+                   help="软取消超期多少秒后硬杀推理子进程")
+    p.add_argument("--log-file", default="",
+                   help="结构化日志文件，默认 <运行期目录>/serve.log")
+    p.add_argument("--log-level", default="info", choices=["debug", "info", "warn", "error"])
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    cfg = ServeConfig(host=args.host, port=args.port, device=args.device,
+                      idle_timeout=args.idle_timeout, cancel_grace=args.cancel_grace,
+                      log_file=args.log_file, log_level=args.log_level)
+    server = Server(cfg)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
