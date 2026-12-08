@@ -6,7 +6,7 @@
 - 音乐页（music）：MDX23C-InstVoc HQ — 人声 / 伴奏 两轨，44.1 kHz
 - 音乐页（music）：htdemucs_ft — 鼓 / 贝斯 / 其他 / 人声 四轨，44.1 kHz
 
-当前状态：**后端（S1–S2）**。只有命令行，没有界面。
+当前状态：**后端与界面（S1–S3）**；打包交付（S4）未做。
 
 ## 目录
 
@@ -16,8 +16,11 @@ src/asw/
   registry.py     models.json 读取与校验
   audio.py        解码 / 重采样 / 写 WAV
   engines/        三个引擎适配器 + 统一接口
-  cli.py          命令行入口
+  cli.py          命令行入口（list / separate / gui）
+  gui/            PySide6 界面：app.py 主窗口、worker.py 后台线程、idw_theme.py 主题副本
 models.json       权重与代码路径登记（绝对路径，不复制权重）
+tests/            test_core.py 后端单测、gui_smoke.py 界面自测（离屏）
+tools/            check-theme-sync.ps1 核对主题副本与 design-system 源文件是否同步
 ```
 
 源码仓只放代码：venv 与权重都在仓库外（`D:/My-Software/AudioWorkbench/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`）。
@@ -32,6 +35,27 @@ D:\My-Software\AudioWorkbench\python\python.exe -m asw.cli separate 输入.wav -
 （从本仓根以 `PYTHONPATH=src` 运行，或先 `pip install -e .`。）
 
 `--engine` 取值：`bandit` / `mdx23c` / `demucs`。`--tracks` 可选，逗号分隔，只导出指定轨道。
+
+## 界面
+
+```
+python -m asw.cli gui                       # 空窗口，拖文件进来
+python -m asw.cli gui 输入.wav --out 输出目录 --page film  --model bandit_multi
+python -m asw.cli gui 输入.wav --out 输出目录 --page music --model htdemucs_ft
+```
+
+- 页面决定可选引擎：影视页只有 Bandit，音乐页有 MDX23C 与 htdemucs_ft。
+- 引擎决定输出轨道与采样率，界面显式标注，不静默重采样。
+- 支持拖放文件与文件夹；运行中可「停止」，已写出的文件保留，未开始的文件不处理。
+- 环境变量：`ASW_AUTOSTART=1` 启动后自动开跑，`ASW_AUTOCLOSE=1` 完成后自动关窗（自动化验证用）。
+
+界面自测（离屏，不抢前台焦点）：
+
+```
+$env:QT_QPA_PLATFORM='offscreen'; python tests/gui_smoke.py
+```
+
+界面颜色全部来自 `gui/idw_theme.py`（design-system 的 vendored 副本），界面代码里不写色值；副本与源文件是否同步用 `tools/check-theme-sync.ps1` 核对。
 
 ## 依赖与来源
 
