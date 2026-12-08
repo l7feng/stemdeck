@@ -390,7 +390,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for t in info.get("tracks", []):
             key, _, label = t.partition("(")
             label = label.rstrip(")") or key
-            chk = QtWidgets.QCheckBox("%s（%s）" % (label, key))
+            en = key[:1].upper() + key[1:]
+            chk = QtWidgets.QCheckBox("%s（%s）" % (label, en))
             chk.setObjectName("Track")
             chk.setChecked(True)
             chk.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
