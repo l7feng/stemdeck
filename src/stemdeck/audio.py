@@ -41,7 +41,7 @@ def _load_via_ffmpeg(path):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise AudioError("torchaudio 解码失败且系统无 ffmpeg：%s" % path)
-    tmp = os.path.join(tempfile.gettempdir(), "asw_decode_%d.wav" % os.getpid())
+    tmp = os.path.join(tempfile.gettempdir(), "stemdeck_decode_%d.wav" % os.getpid())
     cmd = [ffmpeg, "-y", "-v", "error", "-i", path, "-ac", str(TARGET_CHANNELS), tmp]
     subprocess.run(cmd, check=True, creationflags=0x08000000 if os.name == "nt" else 0)
     try:

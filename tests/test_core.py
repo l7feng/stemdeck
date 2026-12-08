@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import torch  # noqa: E402
 
-from asw import audio, engines, fftfix, registry  # noqa: E402
+from stemdeck import audio, engines, fftfix, registry  # noqa: E402
 
 
 class TestRegistry(unittest.TestCase):

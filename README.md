@@ -1,6 +1,6 @@
-# audio-workbench
+# StemDeck
 
-音频分离工作台：把三个分离引擎收进同一套后端与界面。
+分轨台：把三个分离引擎收进同一套后端与界面。
 
 - 影视页（film）：Bandit v2 multi — 对白 / 音乐 / 音效 三轨，48 kHz
 - 音乐页（music）：MDX23C-InstVoc HQ — 人声 / 伴奏 两轨，44.1 kHz
@@ -8,10 +8,16 @@
 
 当前状态：**后端与界面（S1–S3）**；打包交付（S4）未做。
 
+## 产品方向
+
+- **模型中心**：模型可自由下载、按需安装，权重不进安装包；界面里给出模型卡（来源、许可、采样率、轨道数），点一下就下载并校验。
+- **多窗口**：影视 / 音乐之外继续加窗口（模型库、批处理、对比试听），窗口只决定任务类型，引擎仍走同一后端。
+- **插件形态**：独立版与 VST3／AAX／ARA 2 插件共用同一内核服务，插件与独立版可以互相接通（见知识库项目 96）。
+
 ## 目录
 
 ```
-src/asw/
+src/stemdeck/
   fftfix.py       cuFFT 补丁（本机 torch 2.0.1+cu118 在 CUDA 上跑 torch.stft 会 0xC0000005）
   registry.py     models.json 读取与校验
   audio.py        解码 / 重采样 / 写 WAV
@@ -24,13 +30,13 @@ tests/            test_core.py 后端单测、gui_smoke.py 界面自测（离屏
 tools/            check-theme-sync.ps1 核对主题副本；make_icon.py 由 SVG 渲染并打包图标
 ```
 
-源码仓只放代码：venv 与权重都在仓库外（`D:/My-Software/AudioWorkbench/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`）。
+源码仓只放代码：venv 与权重都在仓库外（`D:/My-Software/StemDeck/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`）。
 
 ## 运行
 
 ```
-D:\My-Software\AudioWorkbench\python\python.exe -m asw.cli list
-D:\My-Software\AudioWorkbench\python\python.exe -m asw.cli separate 输入.wav --engine bandit --out 输出目录
+D:\My-Software\StemDeck\python\python.exe -m stemdeck.cli list
+D:\My-Software\StemDeck\python\python.exe -m stemdeck.cli separate 输入.wav --engine bandit --out 输出目录
 ```
 
 （从本仓根以 `PYTHONPATH=src` 运行，或先 `pip install -e .`。）
@@ -40,15 +46,15 @@ D:\My-Software\AudioWorkbench\python\python.exe -m asw.cli separate 输入.wav -
 ## 界面
 
 ```
-python -m asw.cli gui                       # 空窗口，拖文件进来
-python -m asw.cli gui 输入.wav --out 输出目录 --page film  --model bandit_multi
-python -m asw.cli gui 输入.wav --out 输出目录 --page music --model htdemucs_ft
+python -m stemdeck.cli gui                       # 空窗口，拖文件进来
+python -m stemdeck.cli gui 输入.wav --out 输出目录 --page film  --model bandit_multi
+python -m stemdeck.cli gui 输入.wav --out 输出目录 --page music --model htdemucs_ft
 ```
 
 - 页面决定可选引擎：影视页只有 Bandit，音乐页有 MDX23C 与 htdemucs_ft。
 - 引擎决定输出轨道与采样率，界面显式标注，不静默重采样。
 - 支持拖放文件与文件夹；运行中可「停止」，已写出的文件保留，未开始的文件不处理。
-- 环境变量：`ASW_AUTOSTART=1` 启动后自动开跑，`ASW_AUTOCLOSE=1` 完成后自动关窗（自动化验证用）。
+- 环境变量：`STEMDECK_AUTOSTART=1` 启动后自动开跑，`STEMDECK_AUTOCLOSE=1` 完成后自动关窗（自动化验证用）。
 
 界面自测（离屏，不抢前台焦点）：
 
@@ -60,7 +66,7 @@ $env:QT_QPA_PLATFORM='offscreen'; python tests/gui_smoke.py
 
 ## 图标
 
-`src/asw/gui/assets/app.svg` 是图标源文件（手绘 SVG，色值取自 design-system token：深色圆角方板＋白波形＋蓝色箭头与三条分轨），窗口标题栏与任务栏都用它。改图标只改 SVG，然后重跑：
+`src/stemdeck/gui/assets/app.svg` 是图标源文件（手绘 SVG，色值取自 design-system token：深色圆角方板＋白波形＋蓝色箭头与三条分轨），窗口标题栏与任务栏都用它。改图标只改 SVG，然后重跑：
 
 ```
 python tools/make_icon.py
@@ -77,6 +83,6 @@ python tools/make_icon.py
 
 ## 已知限制
 
-- cuFFT：本机驱动 572.83 + torch 2.0.1+cu118，`torch.stft`/`fft.rfft` 在 CUDA 上直接崩。`asw.fftfix` 在进程内把 STFT 的 FFT 挪到 CPU，网络主体仍在 GPU；启动时幂等安装，不依赖外部 sitecustomize。
+- cuFFT：本机驱动 572.83 + torch 2.0.1+cu118，`torch.stft`/`fft.rfft` 在 CUDA 上直接崩。`stemdeck.fftfix` 在进程内把 STFT 的 FFT 挪到 CPU，网络主体仍在 GPU；启动时幂等安装，不依赖外部 sitecustomize。
 - 输出保持各引擎原生采样率，不静默重采样；界面与日志必须标注。
 - 三引擎严格串行，单卡显存没有并行余量。

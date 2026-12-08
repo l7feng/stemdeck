@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""音频分离工作台 · 主界面。
+"""分轨台 · 主界面。
 
 页面切换决定可选引擎，引擎决定输出轨道与采样率；推理在 worker 线程里跑。
 界面层不出现任何色值字面量，颜色全部来自 idw_theme（design-system 的 vendored 副本）。
@@ -119,7 +119,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, files=None, out_dir=None, page="film", model_id=None,
                  device="cuda"):
         super().__init__()
-        self.setWindowTitle("音频分离工作台 %s" % __version__)
+        self.setWindowTitle("分轨台 %s" % __version__)
         if os.path.isfile(ICON_PATH):
             self.setWindowIcon(QtGui.QIcon(ICON_PATH))
         self.resize(1080, 760)
@@ -167,7 +167,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(12)
 
-        title = QtWidgets.QLabel("音频分离工作台")
+        title = QtWidgets.QLabel("分轨台")
         title.setObjectName("Title")
         lay.addWidget(title)
 
@@ -273,7 +273,7 @@ class MainWindow(QtWidgets.QMainWindow):
         out_row = QtWidgets.QHBoxLayout()
         out_row.addWidget(self._section("输出目录"))
         self.out_edit = QtWidgets.QLineEdit()
-        self.out_edit.setPlaceholderText("留空则写到输入文件同级的 asw_out")
+        self.out_edit.setPlaceholderText("留空则写到输入文件同级的 stemdeck_out")
         out_row.addWidget(self.out_edit, 1)
         self.btn_browse = QtWidgets.QPushButton("浏览")
         self.btn_browse.clicked.connect(self._pick_out)
@@ -480,8 +480,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return os.path.abspath(d)
         first = next(iter(self._rows), None)
         if first:
-            return os.path.join(os.path.dirname(first), "asw_out")
-        return os.path.abspath("asw_out")
+            return os.path.join(os.path.dirname(first), "stemdeck_out")
+        return os.path.abspath("stemdeck_out")
 
     def _open_out(self):
         d = self._out_dir()
@@ -567,7 +567,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if ok:
             self.progress.setValue(1000)
         self.append_log(message)
-        if os.environ.get("ASW_AUTOCLOSE") == "1":
+        if os.environ.get("STEMDECK_AUTOCLOSE") == "1":
             QtCore.QTimer.singleShot(1500, self.close)
 
     def append_log(self, text):
@@ -610,6 +610,6 @@ def run(files=None, out_dir=None, page="film", model_id=None, device="cuda"):
     win = MainWindow(files=files, out_dir=out_dir, page=page, model_id=model_id,
                      device=device)
     win.show()
-    if os.environ.get("ASW_AUTOSTART") == "1":
+    if os.environ.get("STEMDECK_AUTOSTART") == "1":
         QtCore.QTimer.singleShot(1500, win.start)
     return app.exec()

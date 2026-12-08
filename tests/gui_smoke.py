@@ -17,11 +17,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
-from asw import fftfix  # noqa: E402
-from asw.gui.app import MainWindow  # noqa: E402
-from asw.gui.idw_theme import EXTRA_QSS, QSS  # noqa: E402
+from stemdeck import fftfix  # noqa: E402
+from stemdeck.gui.app import MainWindow  # noqa: E402
+from stemdeck.gui.idw_theme import EXTRA_QSS, QSS  # noqa: E402
 
-FIX = r"D:\My-Temporary\_scratch\asw-test"
+FIX = r"D:\My-Temporary\_scratch\stemdeck-test"
 FILM = os.path.join(FIX, "film_voice_40s.wav")
 OUT = os.path.join(FIX, "gui-cancel")
 

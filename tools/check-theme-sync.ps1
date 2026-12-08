@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
-$copy = Join-Path $repo 'src\asw\gui\idw_theme.py'
+$copy = Join-Path $repo 'src\stemdeck\gui\idw_theme.py'
 
 $header = Get-Content -LiteralPath $copy -TotalCount 8
 $srcLine = $header | Where-Object { $_ -like '# 来源：*' } | Select-Object -First 1

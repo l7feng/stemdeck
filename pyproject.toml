@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "audio-workbench"
+name = "stemdeck"
 version = "0.1.0"
-description = "音频分离工作台：影视三轨 / 音乐人声伴奏，多引擎统一后端"
+description = "分轨台：影视三轨 / 音乐人声伴奏，多引擎统一后端"
 requires-python = ">=3.9"
 dependencies = []
 
@@ -13,4 +13,4 @@ dependencies = []
 where = ["src"]
 
 [tool.setuptools.package-data]
-"asw.gui" = ["assets/*"]
+"stemdeck.gui" = ["assets/*"]

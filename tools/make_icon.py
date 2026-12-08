@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""从 src/asw/gui/assets/app.svg 渲染多尺寸图标，打包成 app.ico 与 app.png。
+"""从 src/stemdeck/gui/assets/app.svg 渲染多尺寸图标，打包成 app.ico 与 app.png。
 
     python tools/make_icon.py
 
@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6 import QtCore, QtGui, QtSvg  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ASSETS = os.path.normpath(os.path.join(HERE, "..", "src", "asw", "gui", "assets"))
+ASSETS = os.path.normpath(os.path.join(HERE, "..", "src", "stemdeck", "gui", "assets"))
 SVG = os.path.join(ASSETS, "app.svg")
 ICO = os.path.join(ASSETS, "app.ico")
 PNG = os.path.join(ASSETS, "app.png")

@@ -93,18 +93,8 @@ def cmd_separate(args):
     return 0
 
 
-def cmd_gui(args):
-    try:
-        from .gui import app as gui_app
-    except ImportError as exc:
-        print("界面需要 PySide6：pip install PySide6（%s）" % exc)
-        return 2
-    return gui_app.run(files=args.files, out_dir=args.out, page=args.page,
-                       model_id=args.model, device=args.device)
-
-
 def build_parser():
-    p = argparse.ArgumentParser(prog="asw", description="音频分离工作台")
+    p = argparse.ArgumentParser(prog="asw", description="音频分离工作台（后端）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pl = sub.add_parser("list", help="列出模型与可用性")
@@ -119,14 +109,6 @@ def build_parser():
     ps.add_argument("--tracks", help="只导出指定轨道，逗号分隔")
     ps.add_argument("--overwrite", action="store_true")
     ps.set_defaults(func=cmd_separate)
-
-    pg = sub.add_parser("gui", help="打开图形界面")
-    pg.add_argument("files", nargs="*", help="预填的输入文件")
-    pg.add_argument("--out", help="预填输出目录")
-    pg.add_argument("--page", default="film", choices=["film", "music"])
-    pg.add_argument("--model", help="预选模型 id")
-    pg.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
-    pg.set_defaults(func=cmd_gui)
     return p
 
 
