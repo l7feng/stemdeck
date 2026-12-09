@@ -366,4 +366,9 @@ QCheckBox::indicator:checked:disabled {{ background: {ACCENT_DIM}; border-color:
 
 /* ---------- 列表为空时的占位 ---------- */
 QLabel#Empty {{ color: {TEXT_TERTIARY}; font-size: {FS_BODY}; }}
+
+/* ---------- 数字输入的禁用态（视频模式下「数量」不可用） ---------- */
+QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    color: {TEXT_DISABLED}; background: {SURFACE_1}; border-color: {BORDER_SUBTLE};
+}}
 """

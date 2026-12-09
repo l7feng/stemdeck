@@ -47,7 +47,25 @@ def cmd_list(args):
     print("\nfftfix:", "已安装" if _fftfix_status() else "未安装",
           "| cuda:", torch.cuda.is_available(),
           "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "无 GPU")
+    _list_generators()
     return 0
+
+
+def _list_generators():
+    """Woosh 生成模型（另一套环境，单独列）。"""
+    from .sfx import catalog
+
+    rows = catalog.describe()
+    if not rows:
+        return
+    print("\n生成模型（Woosh，文字/视频 → 音效）：")
+    print("%-16s %-14s %-8s %-8s %s" % ("模型", "类型", "采样率", "时长", "状态"))
+    print("-" * 100)
+    for r in rows:
+        status = "可用" if not r["missing"] else "缺件：" + "；".join(r["missing"])
+        print("%-16s %-14s %-8s %-8s %s" % (
+            r["id"], r["kind_label"], r["sample_rate"],
+            "%.1f s" % (r["seconds"] or 0), status))
 
 
 def _fftfix_status():
@@ -291,6 +309,86 @@ def cmd_gui(args):
                        model_id=args.model, device=args.device)
 
 
+def cmd_sfx(args):
+    """音效生成：给了 --prompt / --video 就无界面跑，否则开窗口。"""
+    model_id = args.model
+    from .sfx import catalog
+
+    row = next((r for r in catalog.describe() if r["id"] == model_id), None)
+    if row is None:
+        print("未登记的生成模型：%s（可选：%s）" % (
+            model_id, ", ".join(r["id"] for r in catalog.describe())))
+        return 2
+
+    want_video = bool(args.video)
+    if not args.prompt and not want_video:
+        from .gui import sfx as sfx_gui
+
+        return sfx_gui.run(model_id=model_id, out_dir=args.out or None,
+                           mode="v2a" if row["kind"] == "v2a" else "t2a",
+                           device=args.device)
+
+    if row["missing"]:
+        print("模型不可用：" + "；".join(row["missing"]))
+        return 2
+    if row["kind"] == "v2a" and not want_video:
+        print("这个模型要视频：加 --video 路径")
+        return 2
+    if row["kind"] == "t2a" and want_video:
+        print("这个模型只吃文字：去掉 --video，或换 woosh_vflow / woosh_dvflow")
+        return 2
+
+    from . import sfx
+
+    bridge = sfx.SfxBridge(on_stderr=lambda s: print("  [woosh] %s" % s))
+    prompt = args.prompt or ""
+
+    def on_event(ev):
+        kind = ev.get("ev")
+        if kind == "stage":
+            print("  %s" % ev.get("msg"))
+        elif kind == "log":
+            msg = ev.get("msg") or ""
+            if msg and not msg.startswith("积分"):
+                print("  %s" % msg)
+        elif kind == "result":
+            print("  写出 %s（%.2f s）" % (ev.get("path"), ev.get("seconds") or 0))
+        elif kind == "loaded":
+            print("  模型就绪：%.1f s，显存 %s" % (
+                ev.get("seconds") or 0, ev.get("vram") or "—"))
+
+    try:
+        bridge.start()
+        if args.zh and not prompt:
+            print("翻译中文描述…")
+            prompt = bridge.translate(args.zh)
+            print("  → %s" % prompt)
+        base_dir = (os.path.dirname(os.path.abspath(args.video)) if want_video
+                    else os.getcwd())
+        out_dir = os.path.abspath(args.out or os.path.join(base_dir, "stemdeck_sfx"))
+        os.makedirs(out_dir, exist_ok=True)
+        prefix = "%s_%s" % (args.prefix or "sfx", time.strftime("%Y%m%d-%H%M%S"))
+        print("模型：%s（%s）" % (row["title"], model_id))
+        bridge.load(model_id, device=args.device, on_event=on_event)
+        bridge.generate(model_id, on_event=on_event, prompt=prompt,
+                        batch=args.batch, cfg=args.cfg, seed=args.seed,
+                        out_dir=out_dir, prefix=prefix, device=args.device,
+                        video=args.video, start=args.start)
+        print("输出目录：%s" % out_dir)
+        print("完成。")
+    except sfx.SfxError as exc:
+        print("失败：%s" % exc.message)
+        if exc.hint:
+            print("提示：%s" % exc.hint)
+        return 3
+    except sfx.SfxCancelled:
+        print("已取消。")
+        return 4
+    finally:
+        bridge.close()
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="stemdeck", description="分轨台")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -317,6 +415,21 @@ def build_parser():
     pg.add_argument("--model", help="预选模型 id")
     pg.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     pg.set_defaults(func=cmd_gui)
+
+    pf = sub.add_parser("sfx", help="音效生成（Woosh）：不带提示词就开窗口")
+    pf.add_argument("--prompt", help="英文提示词；给了就无界面直接生成")
+    pf.add_argument("--zh", help="中文描述，自动翻译成英文后生成（需要联网）")
+    pf.add_argument("--model", default="woosh_flow",
+                    help="woosh_flow / woosh_dflow / woosh_vflow / woosh_dvflow")
+    pf.add_argument("--video", default="", help="视频路径（v2a 模型必填）")
+    pf.add_argument("--start", type=float, default=0.0, help="视频从第几秒开始取 8 s")
+    pf.add_argument("--out", help="输出目录，默认 <视频目录或当前目录>/stemdeck_sfx")
+    pf.add_argument("--prefix", default="sfx", help="文件名前缀，自动接时间戳")
+    pf.add_argument("--batch", type=int, default=1, help="生成数量 1–8（仅文本模式）")
+    pf.add_argument("--cfg", type=float, default=4.5, help="提示词引导强度")
+    pf.add_argument("--seed", type=int, default=-1, help="-1 为随机")
+    pf.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    pf.set_defaults(func=cmd_sfx)
 
     pv = sub.add_parser("serve", help="起常驻服务（回环 TCP＋令牌握手）")
     pv.add_argument("--host", default="127.0.0.1")

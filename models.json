@@ -2,7 +2,9 @@
   "_note": "权重与第三方代码只登记路径，不复制。路径为本机实况，换机需改这里。",
   "engine_roots": {
     "bandit_code": "D:/My-Software/BanditV2/bandit-v2",
-    "uvr_app": "D:/My-Software/UVR5/app"
+    "uvr_app": "D:/My-Software/UVR5/app",
+    "woosh_repo": "D:/My-Software/Woosh/Woosh",
+    "woosh_python": "D:/My-Software/Woosh/WPy64-312101/python/python.exe"
   },
   "models": {
     "bandit_multi": {
@@ -33,6 +35,45 @@
       "sample_rate": 44100,
       "tracks": ["drums", "bass", "other", "vocals"],
       "options": {"shifts": 1, "overlap": 0.25, "split": true}
+    }
+  },
+  "generators": {
+    "_note": "生成模型：吃文字/视频吐音效，跑在 Woosh 自己的 py3.12 环境里（见 engine_roots.woosh_*）。",
+    "woosh_flow": {
+      "kind": "t2a",
+      "family": "flow",
+      "title": "Woosh-Flow（质量）",
+      "checkpoint": "checkpoints/Woosh-Flow",
+      "sample_rate": 48000,
+      "seconds": 5.0,
+      "options": {"solver": "dopri5", "atol": 0.001, "rtol": 0.001}
+    },
+    "woosh_dflow": {
+      "kind": "t2a",
+      "family": "dflow",
+      "title": "Woosh-DFlow（极速）",
+      "checkpoint": "checkpoints/Woosh-DFlow",
+      "sample_rate": 48000,
+      "seconds": 5.0,
+      "options": {"steps": 4}
+    },
+    "woosh_vflow": {
+      "kind": "v2a",
+      "family": "flow",
+      "title": "Woosh-VFlow 8s（质量）",
+      "checkpoint": "checkpoints/Woosh-VFlow-8s",
+      "sample_rate": 48000,
+      "seconds": 8.0,
+      "options": {"solver": "dopri5", "atol": 0.001, "rtol": 0.001}
+    },
+    "woosh_dvflow": {
+      "kind": "v2a",
+      "family": "dflow",
+      "title": "Woosh-DVFlow 8s（极速）",
+      "checkpoint": "checkpoints/Woosh-DVFlow-8s",
+      "sample_rate": 48000,
+      "seconds": 8.0,
+      "options": {"steps": 4}
     }
   }
 }

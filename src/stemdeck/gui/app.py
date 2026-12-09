@@ -186,6 +186,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.page_buttons[page] = btn
             lay.addWidget(btn)
 
+        # 音效生成是另一类任务（文字/视频 → 音效），单开一个窗口
+        self.btn_sfx = QtWidgets.QPushButton("音效生成")
+        self.btn_sfx.setObjectName("PageTab")
+        self.btn_sfx.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
+        self.btn_sfx.clicked.connect(self.open_sfx)
+        lay.addWidget(self.btn_sfx)
+
         lay.addStretch(1)
         self.badge_device = QtWidgets.QLabel("")
         self.badge_device.setObjectName("Badge")
@@ -410,6 +417,26 @@ class MainWindow(QtWidgets.QMainWindow):
         idx = self.device_combo.findData(device)
         self.device_combo.setCurrentIndex(idx if idx >= 0 else 0)
 
+    def open_sfx(self):
+        """音效生成窗口：开着就提到前面，关掉后下次重建（旧线程已停）。"""
+        win = getattr(self, "_sfx_win", None)
+        if win is not None:
+            try:
+                win.show()
+                win.raise_()
+                win.activateWindow()
+                return
+            except RuntimeError:            # C++ 对象已销毁
+                self._sfx_win = None
+        from .sfx import SfxWindow
+
+        self._sfx_win = SfxWindow(device=self.device_combo.currentData())
+        self._sfx_win.destroyed.connect(self._forget_sfx)
+        self._sfx_win.show()
+
+    def _forget_sfx(self, *_):
+        self._sfx_win = None
+
     # ------------------------------------------------------------------
     # 文件与输出
     # ------------------------------------------------------------------
@@ -539,6 +566,7 @@ class MainWindow(QtWidgets.QMainWindow):
             w.setEnabled(on)
         for b in self.page_buttons.values():
             b.setEnabled(on)
+        self.btn_sfx.setEnabled(on)      # 分离占着显存时不开第二个窗口
         for c in self.track_checks.values():
             c.setEnabled(on)
         self.btn_stop.setEnabled(not on)
