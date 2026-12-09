@@ -13,7 +13,7 @@
 //   Overwrite → 覆盖；关／开
 //   Progress → 进度
 //
-// 只放静态文案。带动态内容的提示（时长、路径、错误码）留在生成它的模块里。
+// 只放静态文案。带动态内容的提示（片段名、时长、错误码）留在生成它的模块里。
 //-----------------------------------------------------------------------------
 #pragma once
 
@@ -47,25 +47,39 @@ struct UiText
 	const char* labelQuality;
 	const char* labelDevice;
 	const char* labelOverwrite;
-	const char* labelOutputDir;
-	const char* labelInput;
-	const char* buttonBrowse;
 	const char* buttonRun;
 	const char* buttonCancel;
-	const char* placeholderOutputDir;
-	const char* placeholderInput;
 	const char* statusIdle;
 	const char* statusNoController;
 	const char* statusUnreadable;
 	const char* statusSeparator; // 状态行里拼接「状态说明」用
-	const char* filterAudio;     // 文件对话框筛选名
-	const char* filterAll;
 
-	//--- S2 视觉改版（设计稿 C）新增的分组标题与轨道状态字 ---
+	//--- S2 视觉改版（设计稿 C）分组标题与轨道状态字 ---
 	const char* sectionEngine;    // 引擎
 	const char* sectionTracks;    // 轨道
-	const char* sectionIo;        // 输入与输出
+	const char* sectionClip;      // 片段（替代旧「输入与输出」）
 	const char* stateUnavailable; // 不可用
+	const char* stateSolo;        // 独奏
+	const char* hintTrackSolo;    // Shift+单击＝独奏
+
+	//--- 片段卡（S3 ARA）---
+	const char* clipHintNoHost;    // 非 ARA 宿主提示
+	const char* clipHintNoClip;    // 已连接但还没拿到片段
+	const char* clipUntitled;      // 片段名为空时
+	const char* clipCacheReady;    // 片段音频已缓存
+	const char* clipCachePending;  // 等待宿主样本
+	const char* clipNoStems;       // 尚未分离时的说明
+	const char* clipStemsPrefix;   // 「分离结果：」
+	const char* clipStemsSuffix;   // 「 层 · …」
+
+	//--- ARA 状态行 ---
+	const char* statusAraNoHost;     // 未检测到 ARA 宿主
+	const char* statusAraNoClip;     // ARA 已连接但还没拿到片段
+	const char* statusAraSeparator;  // ARA 提示与任务状态之间
+	const char* unitSeconds;         // 秒
+	const char* unitKilohertz;       // kHz
+	const char* unitChannels;        // 声道
+	const char* unitRegions;         // 区域
 };
 
 // 当前语言包（zh-CN）。

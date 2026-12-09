@@ -132,18 +132,15 @@ struct CallbackRestore
 	}
 };
 
-} // namespace
-
-//------------------------------------------------------------------------
-bool buildJobRequest (const State& state, const std::string& inputPath, JobRequest& out,
-                      std::string& error)
+bool buildJobRequestImpl (const State& state, const std::string& inputPath,
+                          const std::string& outDir, JobRequest& out, std::string& error)
 {
 	out = JobRequest {};
 	error.clear ();
 
 	if (inputPath.empty ())
 	{
-		error = "还没有输入音频：先选一个音频文件（M3 暂用手动选择，宿主取音频在后续里程碑）";
+		error = "没有输入音频：先让宿主把 ARA 片段音频准备好";
 		return false;
 	}
 	if (!isValidUtf8 (inputPath))
@@ -188,7 +185,7 @@ bool buildJobRequest (const State& state, const std::string& inputPath, JobReque
 	}
 
 	out.inputPath = inputPath;
-	out.outDir = state.outputDir;
+	out.outDir = outDir;
 	out.engine = model.key;
 	out.modelId = model.defaultModelId;
 	out.tracks = keysOfMask (wanted);
@@ -196,6 +193,35 @@ bool buildJobRequest (const State& state, const std::string& inputPath, JobReque
 	out.overwrite = state.overwrite;
 	out.client = "vst3";
 	return true;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------
+bool buildJobRequest (const State& state, const std::string& inputPath, JobRequest& out,
+                      std::string& error)
+{
+	return buildJobRequestImpl (state, inputPath, state.outputDir, out, error);
+}
+
+//------------------------------------------------------------------------
+bool buildAraJobRequest (const State& state, const std::string& clipWavPath,
+                         const std::string& outDir, JobRequest& out, std::string& error)
+{
+	out = JobRequest {};
+	error.clear ();
+
+	if (outDir.empty ())
+	{
+		error = "临时输出目录为空";
+		return false;
+	}
+	if (!isValidUtf8 (outDir))
+	{
+		error = "临时输出目录不是合法 UTF-8";
+		return false;
+	}
+	return buildJobRequestImpl (state, clipWavPath, outDir, out, error);
 }
 
 //------------------------------------------------------------------------

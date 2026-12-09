@@ -4,7 +4,8 @@
 // 视觉：S2 设计稿 C「石墨紧凑」——石墨灰底、中性蓝强调、彩色只留在轨道图标；
 // 分组卡片、统一自绘下拉、胶囊按钮、紧凑排版。布局与配色参数与
 // D:\My-Temporary\_scratch\stemdeck-s2\ui 的设计稿一致（820×608 DIP）。
-// 功能与参数逻辑不变：13 个参数、下拉循环、轨道开关、覆盖、浏览、运行/取消、进度只读。
+// ARA 改版：去掉输入／输出路径与浏览按钮，第三张卡改为片段摘要；
+// 参数逻辑不变：13 个参数、下拉循环、轨道开关（Shift+单击＝独奏）、覆盖、运行/取消、进度只读。
 //-----------------------------------------------------------------------------
 #include "stemdeckview.h"
 
@@ -16,11 +17,11 @@
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "public.sdk/source/main/moduleinit.h"
 
-#include <shobjidl.h>
-
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iomanip>
+#include <sstream>
 
 namespace StemDeck {
 
@@ -89,20 +90,6 @@ std::wstring utf8ToWide (const std::string& utf8)
 	return wide;
 }
 
-std::string wideToUtf8 (const std::wstring& wide)
-{
-	if (wide.empty ())
-		return {};
-	const int needed = WideCharToMultiByte (CP_UTF8, 0, wide.data (), static_cast<int> (wide.size ()),
-	                                        nullptr, 0, nullptr, nullptr);
-	if (needed <= 0)
-		return {};
-	std::string utf8 (static_cast<size_t> (needed), '\0');
-	WideCharToMultiByte (CP_UTF8, 0, wide.data (), static_cast<int> (wide.size ()), utf8.data (),
-	                     needed, nullptr, nullptr);
-	return utf8;
-}
-
 // String128（char16）→ std::wstring。Windows 上 wchar_t 就是 16 位，直接搬。
 std::wstring string128ToWide (const String128 text)
 {
@@ -111,23 +98,6 @@ std::wstring string128ToWide (const String128 text)
 		wide.push_back (static_cast<wchar_t> (text[i]));
 	return wide;
 }
-
-// 选目录要 COM。宿主主线程通常已经初始化过，RPC_E_CHANGED_MODE 时照用不误，
-// 只有自己初始化成功才负责反初始化。
-struct ComScope
-{
-	HRESULT hr;
-	bool needUninit;
-
-	ComScope () : hr (CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED)), needUninit (SUCCEEDED (hr))
-	{
-	}
-	~ComScope ()
-	{
-		if (needUninit)
-			CoUninitialize ();
-	}
-};
 
 D2D1_RECT_F makeRect (float left, float top, float right, float bottom)
 {
@@ -254,12 +224,18 @@ tresult PLUGIN_API StemDeckView::attached (void* parent, FIDString type)
 	// 定时重画：自动化改参数时窗口能跟着变；顺带复查 DPI（窗口可能被拖到另一块屏）。
 	SetTimer (hwnd, kRefreshTimerId, kRefreshTimerMs, nullptr);
 
+	// 告诉 ARA 宿主编辑器已打开（宿主据此决定是否让文档控制器保持活跃）。
+	if (host)
+		host->setAraEditorOpen (true);
+
 	return CPluginView::attached (parent, type);
 }
 
 //------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckView::removed ()
 {
+	if (host)
+		host->setAraEditorOpen (false);
 	if (hwnd)
 	{
 		KillTimer (hwnd, kRefreshTimerId);
@@ -398,8 +374,11 @@ ID2D1SolidColorBrush* StemDeckView::brush (uint32_t rgb, float alpha)
 //------------------------------------------------------------------------
 bool StemDeckView::ensureRenderTarget ()
 {
-	if (renderTarget)
+	if (hwndRenderTarget)
+	{
+		renderTarget = hwndRenderTarget; // 离屏预览后可能把 renderTarget 指回窗口目标
 		return true;
+	}
 	if (!d2dFactory || !hwnd)
 		return false;
 
@@ -416,11 +395,13 @@ bool StemDeckView::ensureRenderTarget ()
 	const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps =
 	    D2D1::HwndRenderTargetProperties (hwnd, D2D1::SizeU (width, height));
 
-	if (FAILED (d2dFactory->CreateHwndRenderTarget (props, hwndProps, &renderTarget)))
+	if (FAILED (d2dFactory->CreateHwndRenderTarget (props, hwndProps, &hwndRenderTarget)))
 	{
+		hwndRenderTarget = nullptr;
 		renderTarget = nullptr;
 		return false;
 	}
+	renderTarget = hwndRenderTarget;
 	return true;
 }
 
@@ -434,10 +415,11 @@ void StemDeckView::releaseDeviceResources ()
 	}
 	brushCache.clear ();
 
-	if (renderTarget)
+	renderTarget = nullptr;
+	if (hwndRenderTarget)
 	{
-		renderTarget->Release ();
-		renderTarget = nullptr;
+		hwndRenderTarget->Release ();
+		hwndRenderTarget = nullptr;
 	}
 }
 
@@ -515,13 +497,13 @@ void StemDeckView::applyScaleToRenderTarget ()
 //------------------------------------------------------------------------
 void StemDeckView::resizeRenderTarget ()
 {
-	if (!renderTarget || !hwnd)
+	if (!hwndRenderTarget || !hwnd)
 		return;
 	RECT rc {};
 	GetClientRect (hwnd, &rc);
 	const UINT32 width = static_cast<UINT32> (std::max<LONG> (1, rc.right - rc.left));
 	const UINT32 height = static_cast<UINT32> (std::max<LONG> (1, rc.bottom - rc.top));
-	renderTarget->Resize (D2D1::SizeU (width, height));
+	hwndRenderTarget->Resize (D2D1::SizeU (width, height));
 }
 
 //------------------------------------------------------------------------
@@ -541,8 +523,8 @@ void StemDeckView::refreshScale ()
 void StemDeckView::layout ()
 {
 	// 设计稿为固定 820×608；宿主按 getSize 给窗口，缩放只改渲染目标 DPI。
-	float widthDip = static_cast<float> (kDesignWidth);
-	float heightDip = static_cast<float> (kDesignHeight);
+	float widthDip = forcedWidth > 0.f ? forcedWidth : static_cast<float> (kDesignWidth);
+	float heightDip = forcedHeight > 0.f ? forcedHeight : static_cast<float> (kDesignHeight);
 	if (hwnd)
 	{
 		RECT rc {};
@@ -590,14 +572,8 @@ void StemDeckView::layout ()
 		     utf8ToWide (text.trackValues[i]));
 	}
 
-	// 输入与输出
-	add (ItemKind::Label, makeRect (28, 420, 92, 456), 0, utf8ToWide (text.labelOutputDir));
-	add (ItemKind::PathBox, makeRect (92, 420, 708, 456), 0, L"");
-	add (ItemKind::Button, makeRect (716, 420, 792, 456), 0, utf8ToWide (text.buttonBrowse));
-	add (ItemKind::Label, makeRect (28, 464, 92, 500), 0, utf8ToWide (text.labelInput));
-	add (ItemKind::InputBox, makeRect (92, 464, 708, 500), 0, L"");
-	add (ItemKind::Button, makeRect (716, 464, 792, 500), 0, utf8ToWide (text.buttonBrowse));
-	items.back ().forInput = true;
+	// 片段卡：内容随 ARA 状态在 drawItem 里实时绘制，这里只占布局。
+	add (ItemKind::ClipInfo, makeRect (28, 414, 792, 504), 0, L"");
 
 	// 底部：运行 / 取消 / 进度（含标签与百分比）/ 状态行
 	add (ItemKind::RunButton, makeRect (16, 524, 112, 564), 0, utf8ToWide (text.buttonRun));
@@ -683,6 +659,10 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 	if (!renderTarget || trackIndex >= kTrackCount)
 		return;
 
+	// 图标路径必须用渲染目标自己的工厂建，否则窗口目标／离屏目标会撞 D2DERR_WRONG_FACTORY。
+	ID2D1Factory* factory = nullptr;
+	renderTarget->GetFactory (&factory);
+
 	const float w = 1.55f;
 	switch (trackIndex)
 	{
@@ -693,7 +673,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 			ID2D1SolidColorBrush* b = brush (rgb, alpha);
 			if (b)
 				renderTarget->DrawRoundedRectangle (&cap, b, w);
-			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+			ID2D1PathGeometry* pg = createPath (factory, [&] (ID2D1GeometrySink* s) {
 				s->BeginFigure (D2D1::Point2F (cx - 6, cy - 2), D2D1_FIGURE_BEGIN_HOLLOW);
 				D2D1_ARC_SEGMENT arc {};
 				arc.point = D2D1::Point2F (cx + 6, cy - 2);
@@ -716,7 +696,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 		{
 			line (cx + 3, cy - 9, cx + 3, cy + 5, rgb, alpha, w);
 			fillEllipse (cx + 0.5f, cy + 5.5f, 3.2f, 2.3f, rgb, alpha);
-			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+			ID2D1PathGeometry* pg = createPath (factory, [&] (ID2D1GeometrySink* s) {
 				s->BeginFigure (D2D1::Point2F (cx + 3, cy - 9), D2D1_FIGURE_BEGIN_HOLLOW);
 				s->AddBezier (D2D1::BezierSegment (D2D1::Point2F (cx + 8.5f, cy - 8),
 				                                   D2D1::Point2F (cx + 9, cy - 4.5f),
@@ -732,7 +712,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 		}
 		case 2: // 音效：四角星
 		{
-			ID2D1PathGeometry* star = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+			ID2D1PathGeometry* star = createPath (factory, [&] (ID2D1GeometrySink* s) {
 				s->BeginFigure (D2D1::Point2F (cx, cy - 9), D2D1_FIGURE_BEGIN_FILLED);
 				s->AddLine (D2D1::Point2F (cx + 2.2f, cy - 2.2f));
 				s->AddLine (D2D1::Point2F (cx + 9, cy));
@@ -754,7 +734,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 		case 3: // 人声：人形
 		{
 			ellipse (cx, cy - 4.8f, 3.3f, 3.3f, rgb, alpha, w);
-			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+			ID2D1PathGeometry* pg = createPath (factory, [&] (ID2D1GeometrySink* s) {
 				s->BeginFigure (D2D1::Point2F (cx - 6.5f, cy + 7), D2D1_FIGURE_BEGIN_HOLLOW);
 				D2D1_ARC_SEGMENT arc {};
 				arc.point = D2D1::Point2F (cx + 6.5f, cy + 7);
@@ -792,7 +772,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 		case 6: // 贝斯：音箱
 		{
 			strokeRound (makeRect (cx - 8.5f, cy - 6, cx - 3, cy + 6), 1.5f, rgb, alpha, 1.45f);
-			ID2D1PathGeometry* cone = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+			ID2D1PathGeometry* cone = createPath (factory, [&] (ID2D1GeometrySink* s) {
 				s->BeginFigure (D2D1::Point2F (cx - 3, cy - 2), D2D1_FIGURE_BEGIN_HOLLOW);
 				s->AddLine (D2D1::Point2F (cx + 2, cy - 6));
 				s->AddLine (D2D1::Point2F (cx + 2, cy + 6));
@@ -806,7 +786,7 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 			}
 			for (float rr : {3.f, 4.8f})
 			{
-				ID2D1PathGeometry* arcPg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				ID2D1PathGeometry* arcPg = createPath (factory, [&] (ID2D1GeometrySink* s) {
 					s->BeginFigure (D2D1::Point2F (cx + 4.5f, cy - rr),
 					                D2D1_FIGURE_BEGIN_HOLLOW);
 					D2D1_ARC_SEGMENT arc {};
@@ -832,6 +812,9 @@ void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb
 			break;
 		}
 	}
+
+	if (factory)
+		factory->Release ();
 }
 
 //------------------------------------------------------------------------
@@ -866,15 +849,17 @@ void StemDeckView::drawChrome ()
 		strokeRound (card, kCardRadius, kColorBorder, 1.f);
 	}
 
-	// 分组标题：左侧强调色小竖条 + 标题文字
+	// 分组标题：左侧强调色小竖条 + 标题文字；轨道卡右上角挂独奏提示
 	const float tops[3] = {72.f, 184.f, 386.f};
-	const char* titles[3] = {text.sectionEngine, text.sectionTracks, text.sectionIo};
+	const char* titles[3] = {text.sectionEngine, text.sectionTracks, text.sectionClip};
 	for (int i = 0; i < 3; ++i)
 	{
 		fillRound (makeRect (28, tops[i] + 10, 31, tops[i] + 22), 1.5f, kColorAccent, 0.95f);
 		drawText (utf8ToWide (titles[i]), makeRect (38, tops[i] + 5, 238, tops[i] + 26),
 		          fontSection, kColorDim);
 	}
+	drawText (utf8ToWide (text.hintTrackSolo), makeRect (592, tops[1] + 5, 792, tops[1] + 26),
+	          fontTiny, kColorFaint);
 }
 
 //------------------------------------------------------------------------
@@ -900,13 +885,24 @@ std::wstring StemDeckView::paramText (uint32_t paramId) const
 //------------------------------------------------------------------------
 std::wstring StemDeckView::statusText () const
 {
-	std::wstring text = host ? utf8ToWide (host->taskStatus ()) : std::wstring ();
-	if (text.empty ())
-		text = utf8ToWide (uiText ().statusIdle);
-	const std::wstring note = host ? utf8ToWide (host->lastStateNote ()) : std::wstring ();
+	const UiText& text = uiText ();
+	if (!host)
+		return utf8ToWide (text.statusAraNoHost);
+
+	// 片段卡已经承担片段摘要；状态行只在还不可运行时提示原因。
+	const AraClipInfo clip = host->araClipInfo ();
+	if (!clip.bound)
+		return utf8ToWide (text.statusAraNoHost);
+	if (!clip.hasClip)
+		return utf8ToWide (text.statusAraNoClip);
+
+	std::wstring task = utf8ToWide (host->taskStatus ());
+	if (task.empty ())
+		task = utf8ToWide (text.statusIdle);
+	const std::wstring note = utf8ToWide (host->lastStateNote ());
 	if (!note.empty ())
-		text += utf8ToWide (uiText ().statusSeparator) + note;
-	return text;
+		task += utf8ToWide (text.statusSeparator) + note;
+	return task;
 }
 
 //------------------------------------------------------------------------
@@ -917,6 +913,24 @@ bool StemDeckView::trackBelongsToCurrentModel (uint32_t paramId) const
 	const int32 model = indexFromNormalized (paramNormalized (kParamModel), kModelCount);
 	const uint32_t bit = kTracks[paramId - kParamTrackFirst].mask;
 	return (kModels[model].tracksMask & bit) != 0;
+}
+
+//------------------------------------------------------------------------
+bool StemDeckView::trackSoloed (uint32_t paramId) const
+{
+	if (!host || !isTrackParam (static_cast<ParamID> (paramId)))
+		return false;
+	const uint32_t bit = kTracks[paramId - kParamTrackFirst].mask;
+	return (host->trackSoloMask () & bit) != 0;
+}
+
+//------------------------------------------------------------------------
+bool StemDeckView::canRunTask () const
+{
+	if (!host || host->taskRunning ())
+		return false;
+	const AraClipInfo clip = host->araClipInfo ();
+	return clip.bound && clip.hasClip && clip.sourceCacheReady;
 }
 
 //------------------------------------------------------------------------
@@ -938,10 +952,6 @@ void StemDeckView::drawItem (const Item& item)
 {
 	switch (item.kind)
 	{
-		case ItemKind::Label:
-			drawText (item.text, item.rect, fontValue, kColorDim);
-			break;
-
 		case ItemKind::ParamBox:
 		{
 			drawText (item.text, makeRect (item.rect.left, item.rect.top - 14, item.rect.right,
@@ -986,18 +996,21 @@ void StemDeckView::drawItem (const Item& item)
 			const uint32_t color = kTrackColors[index];
 			const bool on = indexFromNormalized (paramNormalized (item.paramId), 2) != 0;
 			const bool enabled = trackBelongsToCurrentModel (item.paramId);
+			const bool soloed = enabled && trackSoloed (item.paramId);
+			const bool audible = on || soloed;
 
 			fillRound (item.rect, kCardRadius, kColorSurface);
-			strokeRound (item.rect, kCardRadius, kColorBorder, 1.f);
+			strokeRound (item.rect, kCardRadius, soloed ? kColorAccent : kColorBorder,
+			             soloed ? 0.95f : 1.f);
 
 			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
 			const D2D1_RECT_F tile =
 			    makeRect (item.rect.left + 10, cy - 15, item.rect.left + 40, cy + 15);
 			if (enabled)
 			{
-				fillRound (tile, 7.f, color, on ? 0.16f : 0.10f);
-				strokeRound (tile, 7.f, color, on ? 0.5f : 0.3f);
-				drawIcon (index, (tile.left + tile.right) / 2.f, cy, color, on ? 1.f : 0.55f);
+				fillRound (tile, 7.f, color, audible ? 0.16f : 0.10f);
+				strokeRound (tile, 7.f, color, audible ? 0.5f : 0.3f);
+				drawIcon (index, (tile.left + tile.right) / 2.f, cy, color, audible ? 1.f : 0.55f);
 			}
 			else
 			{
@@ -1010,15 +1023,17 @@ void StemDeckView::drawItem (const Item& item)
 			drawText (item.text,
 			          makeRect (textLeft, item.rect.top + 9, item.rect.right - 32,
 			                    item.rect.top + 35),
-			          fontBody, enabled ? (on ? kColorText : kColorDim) : kColorFaint);
+			          fontBody, enabled ? (audible ? kColorText : kColorDim) : kColorFaint);
 			const std::wstring state = utf8ToWide (
-			    enabled ? (on ? uiText ().overwriteOn : uiText ().overwriteOff)
+			    enabled ? (soloed ? uiText ().stateSolo
+			                      : (on ? uiText ().overwriteOn : uiText ().overwriteOff))
 			            : uiText ().stateUnavailable);
 			drawText (state,
 			          makeRect (textLeft, item.rect.top + 33, item.rect.right - 32,
 			                    item.rect.top + 55),
-			          fontTiny, enabled ? (on ? color : kColorFaint) : kColorFaint,
-			          (on && enabled) ? 0.95f : 0.9f);
+			          fontTiny, enabled ? (soloed ? kColorAccent : (on ? color : kColorFaint))
+			                            : kColorFaint,
+			          (audible && enabled) ? 0.95f : 0.9f);
 
 			// 竖向推子观感（纯视觉，不代表连续值；C 版统一用中性蓝）
 			const float fx = item.rect.right - 18.f;
@@ -1026,7 +1041,7 @@ void StemDeckView::drawItem (const Item& item)
 			const float gBot = item.rect.bottom - 13.f;
 			fillRound (makeRect (fx - 2, gTop, fx + 2, gBot), 2.f, 0x000000, 0.32f);
 			const float thumbH = 7.f;
-			const bool active = enabled && on;
+			const bool active = enabled && audible;
 			const float thumbY = active ? gTop + 2.f : gBot - thumbH - 2.f;
 			if (active)
 			{
@@ -1041,48 +1056,80 @@ void StemDeckView::drawItem (const Item& item)
 			break;
 		}
 
-		case ItemKind::PathBox:
+		case ItemKind::ClipInfo:
 		{
-			fillRound (item.rect, kFieldRadius, kColorField);
-			strokeRound (item.rect, kFieldRadius, kColorFieldBorder, 1.f);
-			std::wstring path = host ? utf8ToWide (host->outputDir ()) : std::wstring ();
-			const bool empty = path.empty ();
-			if (empty)
-				path = utf8ToWide (uiText ().placeholderOutputDir);
-			drawText (path, makeRect (item.rect.left + 10, item.rect.top, item.rect.right - 10,
-			                          item.rect.bottom),
-			          fontTiny, empty ? kColorFaint : kColorDim);
+			const UiText& text = uiText ();
+			const AraClipInfo clip = host ? host->araClipInfo () : AraClipInfo {};
+			if (!host || !clip.bound || !clip.hasClip)
+			{
+				const char* hint =
+				    (host && clip.bound) ? text.clipHintNoClip : text.clipHintNoHost;
+				drawText (utf8ToWide (hint),
+				          makeRect (item.rect.left, item.rect.top, item.rect.right,
+				                    item.rect.top + 24),
+				          fontTiny, kColorDim);
+				break;
+			}
+
+			std::wstring name = utf8ToWide (clip.name);
+			if (name.empty ())
+				name = utf8ToWide (text.clipUntitled);
+			if (name.size () > 36)
+				name = name.substr (0, 35) + L"…";
+			drawText (name,
+			          makeRect (item.rect.left, item.rect.top, item.rect.right - 170,
+			                    item.rect.top + 24),
+			          fontBody, kColorText);
+
+			// 右上角缓存状态胶囊：有样本＝可运行，没有＝等宿主。
+			const bool ready = clip.sourceCacheReady;
+			const float pillRight = item.rect.right;
+			const D2D1_RECT_F pill =
+			    makeRect (pillRight - 150, item.rect.top + 1, pillRight, item.rect.top + 23);
+			fillRound (pill, 11.f, ready ? 0x23324A : kColorField, 1.f);
+			strokeRound (pill, 11.f, ready ? kColorAccent : kColorFieldBorder, 0.85f);
+			drawText (utf8ToWide (ready ? text.clipCacheReady : text.clipCachePending), pill,
+			          fontTiny, ready ? kColorAccent : kColorFaint);
+
+			std::wostringstream meta;
+			meta << std::fixed << std::setprecision (clip.durationSeconds < 100.0 ? 2 : 1)
+			     << clip.durationSeconds << L" " << utf8ToWide (text.unitSeconds) << L"  ·  "
+			     << std::setprecision (1) << clip.sampleRate / 1000.0 << L" "
+			     << utf8ToWide (text.unitKilohertz) << L"  ·  " << clip.channelCount << L" "
+			     << utf8ToWide (text.unitChannels) << L"  ·  " << clip.regionCount << L" "
+			     << utf8ToWide (text.unitRegions);
+			drawText (meta.str (),
+			          makeRect (item.rect.left, item.rect.top + 27, item.rect.right,
+			                    item.rect.top + 49),
+			          fontTiny, kColorDim);
+
+			if (clip.stemLayerCount > 0)
+			{
+				std::wostringstream stems;
+				stems << utf8ToWide (text.clipStemsPrefix) << clip.stemLayerCount
+				      << utf8ToWide (text.clipStemsSuffix);
+				drawText (stems.str (),
+				          makeRect (item.rect.left, item.rect.top + 56, item.rect.right,
+				                    item.rect.top + 80),
+				          fontTiny, kColorAccent, 0.95f);
+			}
+			else
+			{
+				drawText (utf8ToWide (text.clipNoStems),
+				          makeRect (item.rect.left, item.rect.top + 56, item.rect.right,
+				                    item.rect.top + 80),
+				          fontTiny, kColorFaint);
+			}
 			break;
 		}
-
-		case ItemKind::InputBox:
-		{
-			fillRound (item.rect, kFieldRadius, kColorField);
-			strokeRound (item.rect, kFieldRadius, kColorFieldBorder, 1.f);
-			std::wstring path = host ? utf8ToWide (host->inputPath ()) : std::wstring ();
-			const bool empty = path.empty ();
-			if (empty)
-				path = utf8ToWide (uiText ().placeholderInput);
-			drawText (path, makeRect (item.rect.left + 10, item.rect.top, item.rect.right - 10,
-			                          item.rect.bottom),
-			          fontTiny, empty ? kColorFaint : kColorDim);
-			break;
-		}
-
-		case ItemKind::Button:
-			fillRound (item.rect, 18.f, kColorSurface2, 0.55f);
-			strokeRound (item.rect, 18.f, kColorFieldBorder, 1.f);
-			drawText (item.text, item.rect, fontButton, kColorText);
-			break;
 
 		case ItemKind::RunButton:
 		{
-			const bool busy = host && host->taskRunning ();
-			fillRound (item.rect, 20.f, busy ? kColorSurface : kColorAccent);
+			const bool ready = canRunTask ();
+			fillRound (item.rect, 20.f, ready ? kColorAccent : kColorSurface);
 			strokeRound (item.rect, 20.f,
-			             busy ? kColorGhost : blendColor (kColorAccent, 0xFFFFFF, 0.3f), 0.45f);
-			drawText (item.text, item.rect, fontButton,
-			          busy ? kColorFaint : kColorAccentInk);
+			             ready ? blendColor (kColorAccent, 0xFFFFFF, 0.3f) : kColorGhost, 0.45f);
+			drawText (item.text, item.rect, fontButton, ready ? kColorAccentInk : kColorFaint);
 			break;
 		}
 
@@ -1133,10 +1180,10 @@ void StemDeckView::drawItem (const Item& item)
 }
 
 //------------------------------------------------------------------------
-void StemDeckView::draw ()
+bool StemDeckView::drawFrame ()
 {
-	if (!ensureRenderTarget ())
-		return;
+	if (!renderTarget)
+		return false;
 
 	renderTarget->BeginDraw ();
 	renderTarget->Clear (D2D1::ColorF (kColorBg));
@@ -1146,7 +1193,59 @@ void StemDeckView::draw ()
 
 	const HRESULT result = renderTarget->EndDraw ();
 	if (result == D2DERR_RECREATE_TARGET)
-		releaseDeviceResources (); // 下次绘制重建；设备丢失不是错误
+	{
+		// 窗口目标下次绘制重建；设备丢失不是错误。离屏目标由调用方处理。
+		if (renderTarget == hwndRenderTarget)
+			releaseDeviceResources ();
+		return false;
+	}
+	return SUCCEEDED (result);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::draw ()
+{
+	if (!ensureRenderTarget ())
+		return;
+	drawFrame ();
+}
+
+//------------------------------------------------------------------------
+bool StemDeckView::renderPreview (ID2D1RenderTarget* target, float widthDip, float heightDip)
+{
+	if (!target || !(widthDip > 0.f) || !(heightDip > 0.f))
+		return false;
+
+	ensureFactories ();
+	if (!d2dFactory || !dwriteFactory)
+		return false;
+
+	// 画笔缓存绑定在目标上；预览目标与窗口目标不能混用。
+	auto clearBrushes = [this] () {
+		for (auto& entry : brushCache)
+		{
+			if (entry.second)
+				entry.second->Release ();
+		}
+		brushCache.clear ();
+	};
+	clearBrushes ();
+
+	renderTarget = target;
+	forcedWidth = widthDip;
+	forcedHeight = heightDip;
+	layoutWidth = -1.f;
+	layoutHeight = -1.f;
+	layoutScale = -1.f;
+	layout ();
+
+	const bool ok = drawFrame ();
+
+	forcedWidth = -1.f;
+	forcedHeight = -1.f;
+	renderTarget = nullptr;
+	clearBrushes ();
+	return ok;
 }
 
 //------------------------------------------------------------------------
@@ -1165,7 +1264,7 @@ void StemDeckView::cycleParam (uint32_t paramId)
 }
 
 //------------------------------------------------------------------------
-void StemDeckView::onClick (float dipX, float dipY)
+void StemDeckView::onClick (float dipX, float dipY, bool shiftHeld)
 {
 	for (const Item& item : items)
 	{
@@ -1177,17 +1276,24 @@ void StemDeckView::onClick (float dipX, float dipY)
 		{
 			case ItemKind::ParamBox:
 			case ItemKind::OverwriteSwitch:
-			case ItemKind::TrackCard:
 				cycleParam (item.paramId);
 				return;
-			case ItemKind::Button:
-				if (item.forInput)
-					browseInputFile ();
+			case ItemKind::TrackCard:
+				if (shiftHeld)
+				{
+					// 独奏只在当前引擎能出这条轨道时有效；不可用的卡不响应。
+					if (host && trackBelongsToCurrentModel (item.paramId))
+						host->toggleTrackSolo (item.paramId);
+				}
 				else
-					browseOutputDir ();
+				{
+					cycleParam (item.paramId);
+				}
+				if (hwnd)
+					InvalidateRect (hwnd, nullptr, FALSE);
 				return;
 			case ItemKind::RunButton:
-				if (host)
+				if (host && canRunTask ())
 					host->requestRun ();
 				if (hwnd)
 					InvalidateRect (hwnd, nullptr, FALSE);
@@ -1202,115 +1308,6 @@ void StemDeckView::onClick (float dipX, float dipY)
 				return;
 		}
 	}
-}
-
-//------------------------------------------------------------------------
-void StemDeckView::browseOutputDir ()
-{
-	if (!host || !hwnd)
-		return;
-
-	ComScope com;
-	IFileOpenDialog* dialog = nullptr;
-	if (FAILED (CoCreateInstance (__uuidof (FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
-	                              IID_PPV_ARGS (&dialog))) ||
-	    !dialog)
-		return;
-
-	DWORD options = 0;
-	dialog->GetOptions (&options);
-	dialog->SetOptions (options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
-	                    FOS_NOCHANGEDIR);
-
-	const std::wstring current = utf8ToWide (host->outputDir ());
-	if (!current.empty ())
-	{
-		IShellItem* folder = nullptr;
-		if (SUCCEEDED (SHCreateItemFromParsingName (current.c_str (), nullptr,
-		                                            IID_PPV_ARGS (&folder))) &&
-		    folder)
-		{
-			dialog->SetFolder (folder);
-			folder->Release ();
-		}
-	}
-
-	if (SUCCEEDED (dialog->Show (hwnd)))
-	{
-		IShellItem* item = nullptr;
-		if (SUCCEEDED (dialog->GetResult (&item)) && item)
-		{
-			PWSTR path = nullptr;
-			if (SUCCEEDED (item->GetDisplayName (SIGDN_FILESYSPATH, &path)) && path)
-			{
-				host->setOutputDir (wideToUtf8 (path));
-				CoTaskMemFree (path);
-			}
-			item->Release ();
-		}
-	}
-
-	dialog->Release ();
-	InvalidateRect (hwnd, nullptr, FALSE);
-}
-
-//------------------------------------------------------------------------
-void StemDeckView::browseInputFile ()
-{
-	if (!host || !hwnd)
-		return;
-
-	ComScope com;
-	IFileOpenDialog* dialog = nullptr;
-	if (FAILED (CoCreateInstance (__uuidof (FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
-	                              IID_PPV_ARGS (&dialog))) ||
-	    !dialog)
-		return;
-
-	DWORD options = 0;
-	dialog->GetOptions (&options);
-	dialog->SetOptions (options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST |
-	                    FOS_NOCHANGEDIR);
-
-	// 只列音频；M3 由用户手动选文件，宿主取音频在后续里程碑。
-	static const std::wstring audioName = utf8ToWide (uiText ().filterAudio);
-	static const std::wstring allName = utf8ToWide (uiText ().filterAll);
-	static const COMDLG_FILTERSPEC filters[] = {
-	    {audioName.c_str (), L"*.wav;*.flac;*.mp3;*.ogg;*.m4a;*.aiff;*.aif"},
-	    {allName.c_str (), L"*.*"},
-	};
-	dialog->SetFileTypes (static_cast<UINT> (sizeof (filters) / sizeof (filters[0])), filters);
-
-	const std::wstring current = utf8ToWide (host->inputPath ());
-	if (!current.empty ())
-	{
-		IShellItem* file = nullptr;
-		if (SUCCEEDED (SHCreateItemFromParsingName (current.c_str (), nullptr,
-		                                            IID_PPV_ARGS (&file))) &&
-		    file)
-		{
-			dialog->SetFileName (current.c_str ());
-			file->Release ();
-		}
-	}
-
-	if (SUCCEEDED (dialog->Show (hwnd)))
-	{
-		IShellItem* item = nullptr;
-		if (SUCCEEDED (dialog->GetResult (&item)) && item)
-		{
-			PWSTR path = nullptr;
-			if (SUCCEEDED (item->GetDisplayName (SIGDN_FILESYSPATH, &path)) && path)
-			{
-				host->setInputPath (wideToUtf8 (path));
-				CoTaskMemFree (path);
-			}
-			item->Release ();
-		}
-	}
-
-	dialog->Release ();
-	InvalidateRect (hwnd, nullptr, FALSE);
 }
 
 //------------------------------------------------------------------------
@@ -1364,7 +1361,7 @@ LRESULT StemDeckView::handleMessage (HWND hWnd, UINT message, WPARAM wParam, LPA
 			const float scale = effectiveScale ();
 			const float dipX = static_cast<float> (static_cast<short> (LOWORD (lParam))) / scale;
 			const float dipY = static_cast<float> (static_cast<short> (HIWORD (lParam))) / scale;
-			onClick (dipX, dipY);
+			onClick (dipX, dipY, (wParam & MK_SHIFT) != 0);
 			return 0;
 		}
 		default:

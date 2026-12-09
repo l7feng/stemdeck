@@ -6,17 +6,22 @@
 
 #include "stemdeckclient.h"
 #include "stemdeckjob.h"
+#include "stemdeckstem.h"
 #include "stemdeckstrings.h"
 #include "stemdecktext.h"
+#include "stemdeckwav.h"
 
 #include "public.sdk/source/vst/vstaudioprocessoralgo.h"
 #include "public.sdk/source/vst/vstparameters.h"
 
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/vst/vstspeaker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
 
 namespace StemDeck {
 
@@ -60,11 +65,58 @@ StringListParameter* makeList (const char* title, ParamID id, const char* const*
 	return param;
 }
 
+// 每次运行一个独立的临时目录：%TEMP%/stemdeck_ara_jobs/job_<时间戳>_<序号>。
+// 目录名只含 ASCII，服务进程与插件进程同机同用户，路径可直接传给服务。
+std::string createJobTempDir (std::string& error)
+{
+	error.clear ();
+	std::error_code ec;
+	const std::filesystem::path base = std::filesystem::temp_directory_path (ec);
+	if (ec)
+	{
+		error = "取系统临时目录失败：" + ec.message ();
+		return {};
+	}
+	static std::atomic<uint32_t> serial {0};
+	const auto stamp = std::chrono::duration_cast<std::chrono::nanoseconds> (
+	                       std::chrono::system_clock::now ().time_since_epoch ())
+	                       .count ();
+	const std::string name =
+	    "job_" + std::to_string (static_cast<long long> (stamp)) + "_" +
+	    std::to_string (serial.fetch_add (1, std::memory_order_relaxed));
+	const std::filesystem::path dir = base / "stemdeck_ara_jobs" / name;
+	std::filesystem::create_directories (dir, ec);
+	if (ec)
+	{
+		error = "创建临时任务目录失败：" + ec.message ();
+		return {};
+	}
+	return dir.u8string ();
+}
+
+// 任务结束（成功、失败、取消、异常）都清掉临时目录；
+// 结果已经读进内存，输入 WAV 与输出 WAV 都不再需要。
+struct TempDirCleanup
+{
+	std::filesystem::path path;
+	~TempDirCleanup ()
+	{
+		if (!path.empty ())
+		{
+			std::error_code ec;
+			std::filesystem::remove_all (path, ec);
+		}
+	}
+};
+
 } // namespace
 
 //------------------------------------------------------------------------
 StemDeckEffect::StemDeckEffect ()
 {
+	// ARA 渲染要在 process() 里知道宿主是否在播放。没绑 ARA 时宿主不会给
+	// projectTimeSamples／播放状态，所以这里只提需求，不改变既有透传路径。
+	processContextRequirements.needTransportState ();
 }
 
 //------------------------------------------------------------------------
@@ -205,6 +257,53 @@ tresult PLUGIN_API StemDeckEffect::setParamNormalized (ParamID tag, ParamValue v
 }
 
 //------------------------------------------------------------------------
+tresult PLUGIN_API StemDeckEffect::setActive (TBool state)
+{
+	const tresult result = SingleComponentEffect::setActive (state);
+	if (result != kResultOk)
+		return result;
+
+	_isActive.store (state != 0);
+	updateAraRendering (state != 0);
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::updateAraRendering (bool active)
+{
+	auto* renderer =
+	    _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ();
+	if (!renderer)
+	{
+		_araRenderingEnabled.store (false);
+		return;
+	}
+
+	// 未激活或还没 setup 时关掉渲染；启用需要采样率与输出声道数。
+	if (!active || !(processSetup.sampleRate > 0.0))
+	{
+		if (_araRenderingEnabled.exchange (false))
+			renderer->disableRendering ();
+		return;
+	}
+
+	int32 channels = 2;
+	if (!audioOutputs.empty ())
+	{
+		if (auto* bus = FCast<AudioBus> (audioOutputs[0].get ()))
+		{
+			const int32 busChannels = SpeakerArr::getChannelCount (bus->getArrangement ());
+			if (busChannels > 0)
+				channels = busChannels;
+		}
+	}
+
+	renderer->enableRendering (processSetup.sampleRate, channels,
+	                           processSetup.maxSamplesPerBlock, true);
+	_araRenderingEnabled.store (true);
+}
+
+//------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckEffect::process (ProcessData& data)
 {
 	//---1) 参数变化：只更新处理侧取值，不分配、不加锁、不碰磁盘---
@@ -226,7 +325,42 @@ tresult PLUGIN_API StemDeckEffect::process (ProcessData& data)
 		}
 	}
 
-	//---2) 音频原样透传---
+	//---2) ARA 模式：按宿主播放位置渲染片段（含分离后的图层）---
+	if (auto* araRenderer =
+	        _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ())
+	{
+		if (data.numOutputs == 0)
+			return kResultOk;
+		auto& out = data.outputs[0];
+		if (out.numChannels <= 0)
+			return kResultOk;
+
+		const ARA::ARASamplePosition position =
+		    data.processContext ? data.processContext->projectTimeSamples : 0;
+		const bool playing =
+		    data.processContext &&
+		    (data.processContext->state & ProcessContext::kPlaying) != 0;
+
+		if (processSetup.symbolicSampleSize == kSample32 && out.channelBuffers32)
+		{
+			araRenderer->renderPlaybackRegions (out.channelBuffers32, out.numChannels,
+			                                    position, data.numSamples, playing);
+		}
+		else
+		{
+			// 64 位缓冲（或宿主没给缓冲指针）：ARA 渲染只准备 32 位路径，
+			// 这一块必须显式写静音，不能把未初始化内存送出去。
+			void** outBuffers = getChannelBuffersPointer (processSetup, out);
+			const uint32 frameBytes =
+			    getSampleFramesSizeInBytes (processSetup, data.numSamples);
+			for (int32 c = 0; c < out.numChannels; ++c)
+				std::memset (outBuffers[c], 0, frameBytes);
+		}
+		out.silenceFlags = 0;
+		return kResultOk;
+	}
+
+	//---3) 非 ARA 宿主：音频原样透传---
 	if (data.numInputs == 0 || data.numOutputs == 0)
 		return kResultOk;
 
@@ -284,11 +418,13 @@ void StemDeckEffect::applyState (const State& state)
 	quality.store (clampIndex (state.quality, kQualityCount));
 	device.store (clampIndex (state.device, kDeviceCount));
 	overwrite.store (state.overwrite);
+	soloMask.store (0); // 独奏是运行期试听状态，不随工程存盘
 	{
 		std::lock_guard<std::mutex> lock (stateMutex);
 		outputDirValue = state.outputDir;
 	}
 	pushParamsFromPlain ();
+	updateAraLayerMasks ();
 }
 
 //------------------------------------------------------------------------
@@ -348,6 +484,10 @@ void StemDeckEffect::editParamFromView (uint32_t paramId, double normalized)
 	setParamNormalized (tag, value); // 同步处理侧取值与控制器参数值
 	performEdit (tag, value);        // 通知宿主（自动化录制／撤销）
 	endEdit (tag);
+
+	// 轨道开关同时是图层静音开关：改了之后立即同步给 ARA 渲染器。
+	if (isTrackParam (tag))
+		updateAraLayerMasks ();
 }
 
 //------------------------------------------------------------------------
@@ -424,6 +564,11 @@ void StemDeckEffect::stopWorker ()
 	if (worker.joinable ())
 		worker.join ();
 	taskState.store (0);
+	{
+		std::lock_guard<std::mutex> lock (pendingMutex);
+		pendingStems = PendingStems {};
+		pendingStemsReady = false;
+	}
 }
 
 //------------------------------------------------------------------------
@@ -436,21 +581,68 @@ void StemDeckEffect::requestRun ()
 		return;
 	}
 
-	const State state = currentState ();
-	const std::string input = inputPath ();
-	JobRequest request;
-	std::string error;
-	if (!buildJobRequest (state, input, request, error))
+	const UiText& text = uiText ();
+	const AraClipInfo clip = araClipInfo ();
+	if (!clip.bound)
 	{
-		setTaskStatus (error); // 参数不合法：显式报错，不提交
+		setTaskStatus (text.statusAraNoHost);
 		return;
 	}
+	if (!clip.hasClip)
+	{
+		setTaskStatus (text.statusAraNoClip);
+		return;
+	}
+
+	auto* renderer =
+	    _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ();
+	ClipAudioSnapshot clipAudio;
+	std::string error;
+	if (!renderer || !renderer->capturePrimaryClipAudio (clipAudio, error))
+	{
+		setTaskStatus (error.empty () ? std::string ("读取 ARA 片段音频失败") : error);
+		return;
+	}
+
+	const State state = currentState ();
+	const std::string tempDir = createJobTempDir (error);
+	if (tempDir.empty ())
+	{
+		setTaskStatus (error);
+		return;
+	}
+
+	std::error_code ec;
+	const std::filesystem::path tempPath = std::filesystem::u8path (tempDir);
+	const std::string inputPath = (tempPath / "clip.wav").u8string ();
+	const std::string outDir = (tempPath / "out").u8string ();
 
 	cancelFlag.store (false);
 	progressValue.store (0.0);
 	taskState.store (1);
-	setTaskStatus ("正在连接分轨台服务…");
-	worker = std::thread ([this, request] { runTask (request); });
+	updateAraLayerMasks ();
+	const std::string displayName = clipAudio.name.empty () ? std::string ("（未命名）") : clipAudio.name;
+	setTaskStatus ("已读取片段：" + displayName + "，正在准备临时 WAV…");
+
+	try
+	{
+		worker = std::thread ([this, clipAudio = std::move (clipAudio), state, tempDir,
+		                       inputPath, outDir] () mutable {
+			runAraTask (std::move (clipAudio), state, tempDir, inputPath, outDir);
+		});
+	}
+	catch (const std::exception& exception)
+	{
+		taskState.store (0);
+		cancelFlag.store (false);
+		{
+			std::lock_guard<std::mutex> lock (pendingMutex);
+			pendingStemsReady = false;
+		}
+		std::error_code removeEc;
+		std::filesystem::remove_all (std::filesystem::u8path (tempDir), removeEc);
+		setTaskStatus (std::string ("启动任务线程失败：") + exception.what ());
+	}
 }
 
 //------------------------------------------------------------------------
@@ -466,14 +658,88 @@ void StemDeckEffect::requestCancel ()
 //------------------------------------------------------------------------
 void StemDeckEffect::refreshFromTask ()
 {
-	// 任务线程只写原子量；这里（消息线程）才碰参数对象。
+	// 任务线程只写原子量／待装快照；这里（消息线程）才碰参数与 ARA 模型图。
 	setProgress (progressValue.load ());
+	installPendingStems ();
+	updateAraLayerMasks ();
 	joinFinishedWorker ();
 }
 
 //------------------------------------------------------------------------
-void StemDeckEffect::runTask (const JobRequest& request)
+void StemDeckEffect::appendTaskStatus (const std::string& suffix)
 {
+	std::lock_guard<std::mutex> lock (taskMutex);
+	taskStatusText += suffix;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::installPendingStems ()
+{
+	PendingStems pending;
+	{
+		std::lock_guard<std::mutex> lock (pendingMutex);
+		if (!pendingStemsReady)
+			return;
+		pending = std::move (pendingStems);
+		pendingStems = PendingStems {};
+		pendingStemsReady = false;
+	}
+
+	auto* renderer =
+	    _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ();
+	std::string error;
+	if (!renderer || !renderer->installStemSnapshot (pending.sourceToken, pending.persistentId,
+	                                                 pending.snapshot, error))
+	{
+		appendTaskStatus ("｜图层未装入：" +
+		                  (error.empty () ? std::string ("ARA 播放渲染器不可用") : error));
+		return;
+	}
+
+	updateAraLayerMasks ();
+	const size_t count = pending.snapshot ? pending.snapshot->layers.size () : 0;
+	appendTaskStatus ("｜已装入 " + std::to_string (count) + " 层图层，可试听");
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::updateAraLayerMasks ()
+{
+	auto* renderer =
+	    _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ();
+	if (renderer)
+		renderer->setLayerMasks (tracksMask.load (), soloMask.load ());
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::runAraTask (ClipAudioSnapshot clipAudio, State jobState,
+                                 std::string tempDir, std::string inputPath,
+                                 std::string outDir)
+{
+	TempDirCleanup cleanup {std::filesystem::u8path (tempDir)};
+
+	setTaskStatus ("正在写出临时片段 WAV…");
+	{
+		WavAudio wav;
+		wav.sampleRate = clipAudio.sampleRate;
+		wav.channels = std::move (clipAudio.channels);
+		std::string writeError;
+		if (!writeFloatWav (inputPath, wav, writeError))
+		{
+			setTaskStatus ("准备片段音频失败：" + writeError);
+			taskState.store (0);
+			return;
+		}
+	}
+
+	JobRequest request;
+	std::string requestError;
+	if (!buildAraJobRequest (jobState, inputPath, outDir, request, requestError))
+	{
+		setTaskStatus (requestError);
+		taskState.store (0);
+		return;
+	}
+
 	JobResult result;
 	ClientOptions options; // 默认 30 s + 5 s 宽限、10 s 心跳，与 Python 客户端同口径
 	options.clientName = "vst3";
@@ -491,6 +757,7 @@ void StemDeckEffect::runTask (const JobRequest& request)
 	};
 	callbacks.onNote = [this] (const std::string& message) { setTaskStatus (message); };
 
+	setTaskStatus ("正在连接分轨台服务…");
 	try
 	{
 		client.connect (); // 读 serve.json → 连接 → 握手；失败抛 ClientError
@@ -506,7 +773,45 @@ void StemDeckEffect::runTask (const JobRequest& request)
 
 	setTaskStatus (describeResult (result));
 	if (result.outcome == JobOutcome::Done)
+	{
 		progressValue.store (1.0);
+
+		std::vector<StemOutputFile> files;
+		for (const JobOutput& output : result.outputs)
+		{
+			if (!output.path.empty ())
+				files.push_back (StemOutputFile {output.key, output.path});
+		}
+
+		StemSnapshot snapshot;
+		std::vector<std::string> warnings;
+		std::string decodeError;
+		if (!loadStemSnapshot (files, snapshot, decodeError, &warnings))
+		{
+			setTaskStatus ("分离完成，但结果音频读取失败：" + decodeError);
+		}
+		else
+		{
+			auto pending = std::make_shared<StemSnapshot> (std::move (snapshot));
+			{
+				std::lock_guard<std::mutex> lock (pendingMutex);
+				pendingStems.sourceToken = clipAudio.sourceToken;
+				pendingStems.persistentId = clipAudio.persistentId;
+				pendingStems.snapshot = pending;
+				pendingStemsReady = true;
+			}
+			std::string message =
+			    "分离完成：" + std::to_string (pending->layers.size ()) + " 层图层已就绪";
+			const std::string warning =
+			    !warnings.empty () ? warnings.front ()
+			                       : (!result.warnings.empty () ? result.warnings.front ()
+			                                                    : std::string ());
+			if (!warning.empty ())
+				message += "｜警告：" + warning;
+			setTaskStatus (message);
+		}
+	}
+
 	client.close ();
 	taskState.store (0); // 最后一步：之后消息线程才会 join
 }
@@ -605,6 +910,89 @@ tresult PLUGIN_API StemDeckEffect::getEditorState (IBStream* state)
 tresult PLUGIN_API StemDeckEffect::setComponentState (IBStream* state)
 {
 	return readStateBlock (state);
+}
+
+//------------------------------------------------------------------------
+// ARA 入口点
+//------------------------------------------------------------------------
+const ARA::ARAFactory* PLUGIN_API StemDeckEffect::getFactory ()
+{
+	return StemDeckDocumentController::getARAFactory ();
+}
+
+const ARA::ARAPlugInExtensionInstance* PLUGIN_API StemDeckEffect::bindToDocumentController (
+    ARA::ARADocumentControllerRef /*documentControllerRef*/)
+{
+	// ARA 1 的单参入口已废弃；ARA 2 宿主走 WithRoles，旧宿主不走这里。
+	return nullptr;
+}
+
+const ARA::ARAPlugInExtensionInstance* PLUGIN_API
+StemDeckEffect::bindToDocumentControllerWithRoles (
+    ARA::ARADocumentControllerRef documentControllerRef,
+    ARA::ARAPlugInInstanceRoleFlags knownRoles,
+    ARA::ARAPlugInInstanceRoleFlags assignedRoles)
+{
+	const ARA::ARAPlugInExtensionInstance* instance =
+	    _araPlugInExtension.bindToARA (documentControllerRef, knownRoles, assignedRoles);
+	if (instance && _isActive.load ())
+		updateAraRendering (true); // 绑定可能晚于 setActive
+	return instance;
+}
+
+//------------------------------------------------------------------------
+AraClipInfo StemDeckEffect::araClipInfo () const
+{
+	AraClipInfo info;
+	info.bound = _araPlugInExtension.isBoundToARA ();
+	if (!info.bound)
+		return info;
+
+	if (auto* renderer =
+	        _araPlugInExtension.getPlaybackRenderer<StemDeckPlaybackRenderer> ())
+	{
+		const AraClipInfo clip = renderer->describeClip ();
+		info.hasClip = clip.hasClip;
+		info.sampleAccessEnabled = clip.sampleAccessEnabled;
+		info.sourceCacheReady = clip.sourceCacheReady;
+		info.sampleCacheReady = clip.sampleCacheReady;
+		info.stemLayerCount = clip.stemLayerCount;
+		info.name = clip.name;
+		info.durationSeconds = clip.durationSeconds;
+		info.sampleRate = clip.sampleRate;
+		info.channelCount = clip.channelCount;
+		info.regionCount = clip.regionCount;
+	}
+	return info;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setAraEditorOpen (bool open)
+{
+	if (auto* editorView = _araPlugInExtension.getEditorView ())
+		editorView->setEditorOpen (open);
+}
+
+//------------------------------------------------------------------------
+uint32_t StemDeckEffect::trackSoloMask () const
+{
+	return soloMask.load ();
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::toggleTrackSolo (uint32_t paramId)
+{
+	const ParamID tag = static_cast<ParamID> (paramId);
+	if (!isTrackParam (tag))
+		return;
+	const uint32_t bit = kTracks[tag - kParamTrackFirst].mask;
+	uint32_t current = soloMask.load ();
+	uint32_t next = current;
+	do
+	{
+		next = current ^ bit;
+	} while (!soloMask.compare_exchange_weak (current, next));
+	updateAraLayerMasks ();
 }
 
 //------------------------------------------------------------------------

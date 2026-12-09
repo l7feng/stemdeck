@@ -12,11 +12,13 @@
 
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
 
+#include "stemdeckara.h"
 #include "stemdeckhost.h"
 #include "stemdeckparamids.h"
 #include "stemdeckstate.h"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,7 +27,10 @@ namespace StemDeck {
 
 struct JobRequest; // stemdeckjob.h，定义在 .cpp 里用
 
-class StemDeckEffect : public Steinberg::Vst::SingleComponentEffect, public IStemDeckHost
+class StemDeckEffect : public Steinberg::Vst::SingleComponentEffect,
+                       public IStemDeckHost,
+                       public ARA::IPlugInEntryPoint,
+                       public ARA::IPlugInEntryPoint2
 {
 public:
 	StemDeckEffect ();
@@ -39,6 +44,7 @@ public:
 	//--- 生命周期与处理 ---
 	Steinberg::tresult PLUGIN_API initialize (Steinberg::FUnknown* context) SMTG_OVERRIDE;
 	Steinberg::tresult PLUGIN_API terminate () SMTG_OVERRIDE;
+	Steinberg::tresult PLUGIN_API setActive (Steinberg::TBool state) SMTG_OVERRIDE;
 	Steinberg::tresult PLUGIN_API process (Steinberg::Vst::ProcessData& data) SMTG_OVERRIDE;
 	Steinberg::tresult PLUGIN_API canProcessSampleSize (Steinberg::int32 symbolicSampleSize) SMTG_OVERRIDE;
 
@@ -56,6 +62,23 @@ public:
 
 	Steinberg::IPlugView* PLUGIN_API createView (const char* name) SMTG_OVERRIDE;
 
+	//--- ARA::IPlugInEntryPoint / IPlugInEntryPoint2 ---
+	const ARA::ARAFactory* PLUGIN_API getFactory () SMTG_OVERRIDE;
+	const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentController (
+	    ARA::ARADocumentControllerRef documentControllerRef) SMTG_OVERRIDE;
+	const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentControllerWithRoles (
+	    ARA::ARADocumentControllerRef documentControllerRef,
+	    ARA::ARAPlugInInstanceRoleFlags knownRoles,
+	    ARA::ARAPlugInInstanceRoleFlags assignedRoles) SMTG_OVERRIDE;
+
+	//--- FUnknown：单组件基类 + ARA 两个入口点 ---
+	OBJ_METHODS (StemDeckEffect, SingleComponentEffect)
+	DEFINE_INTERFACES
+		DEF_INTERFACE (ARA::IPlugInEntryPoint)
+		DEF_INTERFACE (ARA::IPlugInEntryPoint2)
+	END_DEFINE_INTERFACES (SingleComponentEffect)
+	REFCOUNT_METHODS (SingleComponentEffect)
+
 	//--- IStemDeckHost（视图用）---
 	void editParamFromView (uint32_t paramId, double normalized) SMTG_OVERRIDE;
 	std::string outputDir () const SMTG_OVERRIDE;
@@ -68,6 +91,10 @@ public:
 	bool taskRunning () const SMTG_OVERRIDE;
 	std::string taskStatus () const SMTG_OVERRIDE;
 	void refreshFromTask () SMTG_OVERRIDE;
+	AraClipInfo araClipInfo () const SMTG_OVERRIDE;
+	void setAraEditorOpen (bool open) SMTG_OVERRIDE;
+	uint32_t trackSoloMask () const SMTG_OVERRIDE;
+	void toggleTrackSolo (uint32_t paramId) SMTG_OVERRIDE;
 
 	// 把归一化进度推进只读参数。只能在消息线程调用（参数对象不是线程安全的）。
 	void setProgress (double normalized);
@@ -83,11 +110,37 @@ private:
 	Steinberg::tresult readStateBlock (Steinberg::IBStream* stream);
 	void setStateNote (const std::string& note);
 
-	//--- 任务线程（M3）---
-	void runTask (const JobRequest& request);
+	//--- 任务线程（Stage 2：ARA 片段 → 临时 WAV → 服务 → 图层）---
+	void runAraTask (ClipAudioSnapshot clipAudio, State jobState, std::string tempDir,
+	                 std::string inputPath, std::string outDir);
 	void setTaskStatus (const std::string& text);
+	void appendTaskStatus (const std::string& suffix);
 	void joinFinishedWorker ();
 	void stopWorker ();
+	void installPendingStems ();
+	void updateAraLayerMasks ();
+
+	struct PendingStems
+	{
+		uintptr_t sourceToken {0};
+		std::string persistentId;
+		std::shared_ptr<const StemSnapshot> snapshot;
+	};
+
+	//--- ARA ---
+	void updateAraRendering (bool active);
+
+	ARA::PlugIn::PlugInExtension _araPlugInExtension;
+	std::atomic<bool> _isActive {false};
+	std::atomic<bool> _araRenderingEnabled {false};
+
+	// 图层试听：静音看轨道参数（tracksMask），独奏只存在运行期。
+	std::atomic<uint32_t> soloMask {0u};
+
+	// 任务线程写、消息线程装；只在持有 pendingMutex 时读写。
+	mutable std::mutex pendingMutex;
+	PendingStems pendingStems;
+	bool pendingStemsReady {false};
 
 	// 处理侧取值：音频线程写、消息线程读，用原子量避免数据竞争。
 	std::atomic<int32_t> modelIndex {0};

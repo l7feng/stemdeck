@@ -3,7 +3,7 @@ cmake_minimum_required (VERSION 3.25.0)
 project (stemdeck-vst3
     VERSION 0.1.0
     DESCRIPTION "StemDeck VST3 shell"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 # ---------------------------------------------------------------------------
@@ -30,6 +30,21 @@ set (SMTG_ENABLE_VST3_HOSTING_EXAMPLES ON CACHE BOOL "" FORCE) # validator：无
 set (SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
 
 add_subdirectory ("${VST3_SDK_ROOT}" "${CMAKE_BINARY_DIR}/vstsdk")
+
+# ---------------------------------------------------------------------------
+# ARA SDK 位置（Celemony ARA 2.3.0，Apache-2.0）。只用 ARA_Library/PlugIn 的静态库；
+# 版本与拉取方式见 tools/fetch_ara_sdk.sh 与 THIRD_PARTY.md。
+# ---------------------------------------------------------------------------
+set (ARA_SDK_ROOT "" CACHE PATH "Path to the ARA SDK root (pinned: 2.3.0)")
+if (NOT ARA_SDK_ROOT AND DEFINED ENV{ARA_SDK_ROOT})
+    set (ARA_SDK_ROOT "$ENV{ARA_SDK_ROOT}")
+endif ()
+if (NOT EXISTS "${ARA_SDK_ROOT}/ARA_Library/CMakeLists.txt")
+    message (FATAL_ERROR
+        "[StemDeck] 找不到 ARA SDK：'${ARA_SDK_ROOT}'\n"
+        "  先跑 plugins/vst3/tools/fetch_ara_sdk.sh，或用 -DARA_SDK_ROOT=<路径> 指定。")
+endif ()
+add_subdirectory ("${ARA_SDK_ROOT}/ARA_Library" "${CMAKE_BINARY_DIR}/arasdk")
 
 # SDK 的 CMakeLists 在它自己的目录作用域里设了这几个变量；我们在本目录建插件目标，
 # 必须自己再设一遍——否则 dllmain.cpp 不会被加进目标，链接期会缺 moduleHandle。
@@ -62,6 +77,16 @@ set (stemdeck_sources
     source/stemdeckclient.h
     source/stemdeckjob.cpp
     source/stemdeckjob.h
+    # ARA：文档控制器／音频源／播放渲染器 + 纯数学渲染。
+    source/stemdeckara.cpp
+    source/stemdeckara.h
+    source/stemdeckrender.cpp
+    source/stemdeckrender.h
+    # ARA 任务：临时 WAV 读写 + 服务结果装配成播放图层。
+    source/stemdeckwav.cpp
+    source/stemdeckwav.h
+    source/stemdeckstem.cpp
+    source/stemdeckstem.h
     source/stemdeckfactory.cpp
     source/version.h
     # 单组件基类不在 SDK 的 sdk 库里（只有示例插件自己编它），得由本目标自己编。
@@ -72,7 +97,7 @@ set (stemdeck_sources
 smtg_add_vst3plugin (StemDeck ${stemdeck_sources})
 
 target_compile_features (StemDeck PUBLIC cxx_std_17)
-target_link_libraries (StemDeck PRIVATE sdk)
+target_link_libraries (StemDeck PRIVATE sdk ARA_PlugIn_Library)
 
 if (WIN32)
     # 编辑器骨架自绘：Win32 + Direct2D/DirectWrite + 文件夹选择对话框（Shell）；
@@ -140,6 +165,68 @@ if (MSVC)
     target_compile_options (stemdeck_service_test PRIVATE /utf-8)
 endif ()
 add_test (NAME stemdeck_service_test COMMAND stemdeck_service_test)
+
+# ---------------------------------------------------------------------------
+# 无界面单测：ARA 播放渲染数学（时间映射、插值、区域裁剪、通道换算）。
+# 纯 C++，不链 SDK、不开窗口。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_render_test
+    tests/render_test.cpp
+    source/stemdeckrender.cpp
+)
+target_include_directories (stemdeck_render_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_render_test PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (stemdeck_render_test PRIVATE /utf-8 /W4)
+endif ()
+add_test (NAME stemdeck_render_test COMMAND stemdeck_render_test)
+
+# ---------------------------------------------------------------------------
+# 无界面单测：WAV 读写（float 往返、PCM 8/16/24/32、EXTENSIBLE、错误路径、UTF-8 路径）。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_wav_test
+    tests/wav_test.cpp
+    source/stemdeckwav.cpp
+)
+target_include_directories (stemdeck_wav_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_wav_test PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (stemdeck_wav_test PRIVATE /utf-8 /W4)
+endif ()
+add_test (NAME stemdeck_wav_test COMMAND stemdeck_wav_test)
+
+# ---------------------------------------------------------------------------
+# 无界面单测：服务结果装配成图层（轨道映射、重复/未知/采样率不一致、独奏筛选）。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_stem_test
+    tests/stem_test.cpp
+    source/stemdeckstem.cpp
+    source/stemdeckwav.cpp
+)
+target_include_directories (stemdeck_stem_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_stem_test PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (stemdeck_stem_test PRIVATE /utf-8 /W4)
+endif ()
+add_test (NAME stemdeck_stem_test COMMAND stemdeck_stem_test)
+
+# ---------------------------------------------------------------------------
+# 无界面布局检查：把编辑器画到 WIC 位图并导出 PNG（820×608 DIP @2x）。
+# 不创建窗口、不启动宿主；只验证离屏绘制与设计稿 C 的布局。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_layout_test
+    tests/layout_test.cpp
+    source/stemdeckview.cpp
+    source/stemdeckstrings.cpp
+)
+target_include_directories (stemdeck_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_layout_test PRIVATE cxx_std_17)
+target_link_libraries (stemdeck_layout_test PRIVATE sdk d2d1 dwrite windowscodecs ole32 user32 gdi32)
+if (MSVC)
+    target_compile_options (stemdeck_layout_test PRIVATE /utf-8)
+endif ()
+add_test (NAME stemdeck_layout_test
+    COMMAND stemdeck_layout_test "${CMAKE_BINARY_DIR}/stemdeck_layout_preview.png")
 
 # ---------------------------------------------------------------------------
 # 无界面冒烟：加载刚构建的插件二进制，核对参数表与状态往返（不开窗口、不建 IPlugView）。

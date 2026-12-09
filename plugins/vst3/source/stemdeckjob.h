@@ -84,6 +84,11 @@ struct JobCallbacks
 bool buildJobRequest (const State& state, const std::string& inputPath, JobRequest& out,
                       std::string& error);
 
+// ARA 路径：输入是插件写出的临时片段 WAV，输出目录也是临时目录；
+// 其它参数（引擎/轨道/设备/质量校验）与 buildJobRequest 完全同口径。
+bool buildAraJobRequest (const State& state, const std::string& clipWavPath,
+                         const std::string& outDir, JobRequest& out, std::string& error);
+
 // 用服务的 `models` 应答复核插件里的静态引擎／轨道表（stemdecktracks.h）。
 // 不一致返回 false 并说明差在哪：宁可报错，也不按其中一边静默提交。
 bool verifyModelTable (const JsonValue& modelsResult, std::string& error);

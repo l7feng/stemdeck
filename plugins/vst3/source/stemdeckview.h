@@ -64,6 +64,10 @@ public:
 	//--- IPlugViewContentScaleSupport ---
 	Steinberg::tresult PLUGIN_API setContentScaleFactor (ScaleFactor factor) SMTG_OVERRIDE;
 
+	// 离屏渲染：把当前布局画到调用方给的 Direct2D 目标（WIC 位图等），不创建窗口。
+	// 只用于布局检查／测试；target 的 DPI 由调用方设置，宽高按 DIP 给。
+	bool renderPreview (ID2D1RenderTarget* target, float widthDip, float heightDip);
+
 	// 窗口过程要静态注册，所以放在 public。
 	static LRESULT CALLBACK wndProc (HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
 
@@ -78,13 +82,10 @@ public:
 private:
 	enum class ItemKind
 	{
-		Label,           // 静态标签（路径行左侧）
 		ParamBox,        // 列表参数：字段 + 上方小标题，点击切到下一档
 		OverwriteSwitch, // 两态参数：标题 + 自绘开关，点击翻转
 		TrackCard,       // 轨道开关卡（彩色图标 + 状态字 + 推子观感）
-		PathBox,         // 输出目录显示（只读）
-		InputBox,        // 输入音频显示（只读）
-		Button,          // 浏览…
+		ClipInfo,        // 片段卡：ARA 片段摘要、样本缓存与图层状态
 		RunButton,
 		CancelButton,
 		Progress, // 进度条 + 左侧标签 + 右侧百分比
@@ -93,10 +94,9 @@ private:
 
 	struct Item
 	{
-		ItemKind kind {ItemKind::Label};
+		ItemKind kind {ItemKind::ParamBox};
 		D2D1_RECT_F rect {0.f, 0.f, 0.f, 0.f};
 		uint32_t paramId {0};
-		bool forInput {false}; // 两个「浏览…」按钮靠它区分：true＝选输入音频
 		std::wstring text;
 	};
 
@@ -120,6 +120,7 @@ private:
 	//--- 绘制（设计稿 C「石墨紧凑」：石墨灰底 + 中性蓝强调，彩色只留在轨道图标）---
 	ID2D1SolidColorBrush* brush (uint32_t rgb, float alpha = 1.f);
 	void draw ();
+	bool drawFrame (); // BeginDraw…EndDraw，窗口与离屏预览共用；成功返回 true
 	void drawChrome (); // 头部 + 三张分组卡的静态部分
 	void drawItem (const Item& item);
 	void drawText (const std::wstring& text, const D2D1_RECT_F& rect, IDWriteTextFormat* format,
@@ -139,11 +140,11 @@ private:
 	std::wstring paramText (uint32_t paramId) const;
 	std::wstring statusText () const;
 	bool trackBelongsToCurrentModel (uint32_t paramId) const;
+	bool trackSoloed (uint32_t paramId) const;
+	bool canRunTask () const;
 	static size_t itemCountForParam (uint32_t paramId);
-	void onClick (float dipX, float dipY);
+	void onClick (float dipX, float dipY, bool shiftHeld);
 	void cycleParam (uint32_t paramId);
-	void browseOutputDir ();
-	void browseInputFile ();
 
 	Steinberg::Vst::IEditController* controller {nullptr}; // 不持有
 	IStemDeckHost* host {nullptr};                          // 不持有
@@ -153,7 +154,8 @@ private:
 	float contentScale {0.f}; // 宿主给的内容缩放；0＝没给，退回 DPI
 
 	ID2D1Factory* d2dFactory {nullptr};
-	ID2D1HwndRenderTarget* renderTarget {nullptr};
+	ID2D1RenderTarget* renderTarget {nullptr}; // 窗口目标或离屏预览目标，不持有
+	ID2D1HwndRenderTarget* hwndRenderTarget {nullptr}; // 自己创建、自己释放
 	IDWriteFactory* dwriteFactory {nullptr};
 	IDWriteTextFormat* fontTitle {nullptr};   // 17 semibold
 	IDWriteTextFormat* fontSection {nullptr}; // 10.5 semibold
@@ -171,6 +173,8 @@ private:
 	float layoutWidth {-1.f};
 	float layoutHeight {-1.f};
 	float layoutScale {-1.f};
+	float forcedWidth {-1.f};  // 离屏预览用；-1＝按窗口／设计尺寸
+	float forcedHeight {-1.f};
 };
 
 } // namespace StemDeck

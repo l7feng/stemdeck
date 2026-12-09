@@ -19,6 +19,22 @@
 
 namespace StemDeck {
 
+// ARA 片段摘要（视图状态行用；只在消息线程取）。
+struct AraClipInfo
+{
+	bool bound {false};              // 宿主是否已按 ARA 2 绑定本实例
+	bool hasClip {false};            // 是否已拿到至少一个播放区域及其音频源
+	bool sampleAccessEnabled {false};
+	bool sourceCacheReady {false};   // 宿主来源样本缓存是否可读（再次运行需要它）
+	bool sampleCacheReady {false};   // 源样本或分离图层已装好（可播放）
+	int stemLayerCount {0};          // 已装入的分离图层数
+	std::string name;                // 片段名（UTF-8，可能为空）
+	double durationSeconds {0.0};
+	double sampleRate {0.0};
+	int channelCount {0};
+	int regionCount {0};
+};
+
 class IStemDeckHost
 {
 public:
@@ -49,6 +65,18 @@ public:
 	virtual std::string taskStatus () const = 0;
 	// 把任务线程写下的进度推到只读参数，并回收已结束的线程。消息线程定时调用。
 	virtual void refreshFromTask () = 0;
+
+	//--- ARA（阶段一先给状态行用；后续片段卡与图层也走这里）---
+	// 取当前实例绑定的 ARA 片段摘要。未绑定时 bound=false。
+	virtual AraClipInfo araClipInfo () const = 0;
+	// 编辑器窗口打开／关闭时上报给 ARA 宿主（EditorView::setEditorOpen）。
+	virtual void setAraEditorOpen (bool open) = 0;
+
+	//--- 图层试听（不持久化，只影响当前 ARA 播放）---
+	// 独奏掩码；0＝没有独奏，此时按轨道参数的开/关决定静音。
+	virtual uint32_t trackSoloMask () const = 0;
+	// 切换某个轨道参数的独奏状态（paramId 必须是轨道参数）。
+	virtual void toggleTrackSolo (uint32_t paramId) = 0;
 };
 
 } // namespace StemDeck

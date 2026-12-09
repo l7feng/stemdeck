@@ -693,6 +693,23 @@ void testBuildJobRequest (const std::filesystem::path& inputFile)
 	CHECK (buildJobRequest (cpu, inputFile.u8string (), request, error));
 	CHECK (request.device == "cpu");
 	CHECK (request.overwrite);
+
+	// ARA 任务：临时输出目录必填，且优先于状态块里的输出目录。
+	CHECK (!buildAraJobRequest (state, inputFile.u8string (), "", request, error));
+	CHECK (error.find ("临时输出目录") != std::string::npos);
+	CHECK (!buildAraJobRequest (state, inputFile.u8string (), "\xFF", request, error));
+	CHECK (error.find ("UTF-8") != std::string::npos);
+
+	State withStateDir = state;
+	withStateDir.outputDir = "D:/state-out";
+	CHECK (buildAraJobRequest (withStateDir, inputFile.u8string (), "D:/tmp/ara-out", request,
+	                          error));
+	CHECK (error.empty ());
+	CHECK (request.inputPath == inputFile.u8string ());
+	CHECK (request.outDir == "D:/tmp/ara-out");
+
+	CHECK (!buildAraJobRequest (state, "", "D:/tmp/ara-out", request, error));
+	CHECK (!error.empty ());
 }
 
 //------------------------------------------------------------------------

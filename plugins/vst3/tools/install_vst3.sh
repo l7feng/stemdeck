@@ -10,6 +10,7 @@
 #
 # 环境变量（都可省略）：
 #   STEMDECK_VST3_SDK_DIR      VST3 SDK 根目录（默认 D:/My-Software/VST3-SDK/v3.8.1_build_84）
+#   STEMDECK_ARA_SDK_DIR       ARA SDK 根目录（默认 D:/My-Software/ARA_SDK/2.3.0）
 #   STEMDECK_VST3_BUILD_DIR    构建目录（默认 plugins/vst3/build）
 #   STEMDECK_VST3_INSTALL_DIR  安装父目录（默认 %LOCALAPPDATA%/Programs/Common/VST3）
 #   STEMDECK_VST3_GENERATOR    CMake 生成器（默认 "Visual Studio 17 2022"）
@@ -23,6 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SDK_ROOT="${STEMDECK_VST3_SDK_DIR:-D:/My-Software/VST3-SDK/v3.8.1_build_84}"
+ARA_SDK_ROOT="${STEMDECK_ARA_SDK_DIR:-D:/My-Software/ARA_SDK/2.3.0}"
 BUILD_DIR="${STEMDECK_VST3_BUILD_DIR:-${PLUGIN_DIR}/build}"
 GENERATOR="${STEMDECK_VST3_GENERATOR:-Visual Studio 17 2022}"
 ARCH="${STEMDECK_VST3_ARCH:-x64}"
@@ -47,6 +49,7 @@ if [ -z "${CMAKE}" ]; then
 fi
 
 echo "[StemDeck] SDK ：${SDK_ROOT}"
+echo "[StemDeck] ARA ：${ARA_SDK_ROOT}"
 echo "[StemDeck] 构建：${BUILD_DIR}（${GENERATOR} / ${ARCH} / ${CONFIG}）"
 echo "[StemDeck] 安装：${DEST}"
 
@@ -55,9 +58,14 @@ if [ ! -f "${SDK_ROOT}/CMakeLists.txt" ]; then
   echo "            先跑：bash plugins/vst3/tools/fetch_vst3sdk.sh" >&2
   exit 1
 fi
+if [ ! -f "${ARA_SDK_ROOT}/ARA_Library/CMakeLists.txt" ]; then
+  echo "[StemDeck] 找不到 ARA SDK：${ARA_SDK_ROOT}" >&2
+  echo "            先跑：bash plugins/vst3/tools/fetch_ara_sdk.sh" >&2
+  exit 1
+fi
 
 # ---- build ----
-"${CMAKE}" -S "${PLUGIN_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" -A "${ARCH}" -DVST3_SDK_ROOT="${SDK_ROOT}"
+"${CMAKE}" -S "${PLUGIN_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" -A "${ARCH}" -DVST3_SDK_ROOT="${SDK_ROOT}" -DARA_SDK_ROOT="${ARA_SDK_ROOT}"
 "${CMAKE}" --build "${BUILD_DIR}" --config "${CONFIG}" --target StemDeck
 
 BUNDLE="${BUILD_DIR}/VST3/${CONFIG}/StemDeck.vst3"
