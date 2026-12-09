@@ -1,18 +1,16 @@
 //-----------------------------------------------------------------------------
-// StemDeck VST3 壳——处理与参数。
+// StemDeck VST3 壳——处理、参数与状态。
 //-----------------------------------------------------------------------------
 #include "stemdeckeffect.h"
 #include "stemdeckview.h"
-#include "version.h"
 
 #include "public.sdk/source/vst/vstaudioprocessoralgo.h"
 #include "public.sdk/source/vst/vstparameters.h"
 
+#include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ustring.h"
-#include "pluginterfaces/vst/ivsteditcontroller.h"
 
-#include "base/source/fstreamer.h"
-
+#include <algorithm>
 #include <cstring>
 
 namespace StemDeck {
@@ -21,10 +19,37 @@ using namespace Steinberg;
 using namespace Steinberg::Vst;
 
 namespace {
-// 状态块版本：以后加字段时靠它区分旧工程文件。
-constexpr int32 kStateVersion = 1;
-constexpr int32 kEditorWidth = 420;
-constexpr int32 kEditorHeight = 140;
+
+void asciiToString128 (String128 out, const char* ascii)
+{
+	// 注意：out 在这里是退化成指针的形参，sizeof(out) 只有 8 字节，
+	// 用 USTRINGSIZE(out) 会把缓冲区长度算成 4、标题被截成 3 个字符。
+	// 必须按类型取长度。
+	UString (out, str16BufferSize (String128)).fromAscii (ascii);
+}
+
+// 建一个列表参数：标题与条目都是 ASCII（界面中文由视图自己画）。
+// defaultIndex 是条目下标，参数当前值与默认值都落在这一档。
+StringListParameter* makeList (const char* title, ParamID id, const char* const* items,
+                               size_t count, int32_t defaultIndex)
+{
+	String128 titleBuf {};
+	asciiToString128 (titleBuf, title);
+
+	auto* param = new StringListParameter (titleBuf, id);
+	for (size_t i = 0; i < count; ++i)
+	{
+		String128 item {};
+		asciiToString128 (item, items[i]);
+		param->appendString (item);
+	}
+
+	const ParamValue normalized = normalizedFromIndex (defaultIndex, count);
+	param->getInfo ().defaultNormalizedValue = normalized;
+	param->setNormalized (normalized);
+	return param;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------
@@ -43,19 +68,45 @@ tresult PLUGIN_API StemDeckEffect::initialize (FUnknown* context)
 	addAudioInput (STR16 ("Stereo In"), SpeakerArr::kStereo);
 	addAudioOutput (STR16 ("Stereo Out"), SpeakerArr::kStereo);
 
-	// 引擎选择（列表参数，可自动化）。
-	auto* model = new StringListParameter (STR16 ("Model"), kParamModel);
-	const char* engines[] = {"Bandit", "MDX23C", "Demucs"};
-	for (auto* name : engines)
+	//--- 引擎 ---
 	{
-		String128 item {};
-		UString (item, USTRINGSIZE (item)).fromAscii (name);
-		model->appendString (item);
+		const char* items[kModelCount] = {};
+		for (size_t i = 0; i < kModelCount; ++i)
+			items[i] = kModels[i].title;
+		parameters.addParameter (makeList ("Model", kParamModel, items, kModelCount, 0));
 	}
-	modelParam = model;
-	parameters.addParameter (model);
 
-	// 只读进度占位，M2 换成真实任务进度。
+	//--- 轨道开关：默认全开 ---
+	{
+		const char* onOff[] = {"Off", "On"};
+		for (size_t i = 0; i < kTrackCount; ++i)
+			parameters.addParameter (
+			    makeList (kTracks[i].title, trackParamId (i), onOff, 2, 1));
+	}
+
+	//--- 质量：非 Standard 目前没有可下发的参数，见 stemdecktracks.h ---
+	{
+		const char* items[kQualityCount] = {};
+		for (size_t i = 0; i < kQualityCount; ++i)
+			items[i] = kQualities[i].title;
+		parameters.addParameter (makeList ("Quality", kParamQuality, items, kQualityCount, 0));
+	}
+
+	//--- 设备 ---
+	{
+		const char* items[kDeviceCount] = {};
+		for (size_t i = 0; i < kDeviceCount; ++i)
+			items[i] = kDevices[i].title;
+		parameters.addParameter (makeList ("Device", kParamDevice, items, kDeviceCount, 0));
+	}
+
+	//--- 覆盖同名输出 ---
+	{
+		const char* onOff[] = {"Off", "On"};
+		parameters.addParameter (makeList ("Overwrite", kParamOverwrite, onOff, 2, 0));
+	}
+
+	//--- 只读进度占位，M3 由任务线程写真实进度 ---
 	parameters.addParameter (STR16 ("Progress"), nullptr, kStepCountContinuous, 0.0,
 	                         ParameterInfo::kIsReadOnly, kParamProgress);
 
@@ -65,7 +116,6 @@ tresult PLUGIN_API StemDeckEffect::initialize (FUnknown* context)
 //------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckEffect::terminate ()
 {
-	modelParam = nullptr; // 参数归 parameters 容器所有，这里只清自己的悬空指针
 	return SingleComponentEffect::terminate ();
 }
 
@@ -78,24 +128,80 @@ tresult PLUGIN_API StemDeckEffect::canProcessSampleSize (int32 symbolicSampleSiz
 }
 
 //------------------------------------------------------------------------
+void StemDeckEffect::applyParamPlain (ParamID tag, ParamValue normalized)
+{
+	switch (tag)
+	{
+		case kParamModel:
+			modelIndex.store (indexFromNormalized (normalized, kModelCount));
+			break;
+		case kParamQuality:
+			quality.store (indexFromNormalized (normalized, kQualityCount));
+			break;
+		case kParamDevice:
+			device.store (indexFromNormalized (normalized, kDeviceCount));
+			break;
+		case kParamOverwrite:
+			overwrite.store (indexFromNormalized (normalized, 2) != 0);
+			break;
+		case kParamProgress:
+			break; // 只读显示参数，不进状态块
+		default:
+			if (isTrackParam (tag))
+			{
+				const uint32_t bit = kTracks[tag - kParamTrackFirst].mask;
+				const bool on = indexFromNormalized (normalized, 2) != 0;
+				uint32_t current = tracksMask.load ();
+				uint32_t next = current;
+				do
+				{
+					next = on ? (current | bit) : (current & ~bit);
+				} while (!tracksMask.compare_exchange_weak (current, next));
+			}
+			break;
+	}
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::pushParamsFromPlain ()
+{
+	setParamNormalized (kParamModel, normalizedFromIndex (modelIndex.load (), kModelCount));
+	setParamNormalized (kParamQuality, normalizedFromIndex (quality.load (), kQualityCount));
+	setParamNormalized (kParamDevice, normalizedFromIndex (device.load (), kDeviceCount));
+	setParamNormalized (kParamOverwrite, overwrite.load () ? 1.0 : 0.0);
+
+	const uint32_t mask = tracksMask.load ();
+	for (size_t i = 0; i < kTrackCount; ++i)
+		setParamNormalized (trackParamId (i), (mask & kTracks[i].mask) ? 1.0 : 0.0);
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API StemDeckEffect::setParamNormalized (ParamID tag, ParamValue value)
+{
+	const tresult result = EditController::setParamNormalized (tag, value);
+	applyParamPlain (tag, value);
+	return result;
+}
+
+//------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckEffect::process (ProcessData& data)
 {
-	//---1) 参数变化：只关心引擎下标---
+	//---1) 参数变化：只更新处理侧取值，不分配、不加锁、不碰磁盘---
 	if (auto* changes = data.inputParameterChanges)
 	{
 		const int32 count = changes->getParameterCount ();
 		for (int32 i = 0; i < count; ++i)
 		{
 			auto* queue = changes->getParameterData (i);
-			if (!queue || queue->getParameterId () != kParamModel)
+			if (!queue)
 				continue;
 			const int32 numPoints = queue->getPointCount ();
 			if (numPoints <= 0)
 				continue;
 			int32 offset = 0;
 			ParamValue value = 0.;
-			if (queue->getPoint (numPoints - 1, offset, value) == kResultTrue && modelParam)
-				modelIndex = static_cast<int32> (modelParam->toPlain (value) + 0.5);
+			if (queue->getPoint (numPoints - 1, offset, value) == kResultTrue)
+				applyParamPlain (queue->getParameterId (), value);
 		}
 	}
 
@@ -134,36 +240,209 @@ tresult PLUGIN_API StemDeckEffect::process (ProcessData& data)
 }
 
 //------------------------------------------------------------------------
-tresult PLUGIN_API StemDeckEffect::setState (IBStream* state)
+State StemDeckEffect::currentState () const
 {
-	IBStreamer streamer (state, kLittleEndian);
-	int32 version = 0;
-	if (!streamer.readInt32 (version))
-		return kResultFalse;
-	int32 savedModel = 0;
-	if (!streamer.readInt32 (savedModel))
+	State state;
+	state.modelIndex = modelIndex.load ();
+	state.tracksMask = tracksMask.load ();
+	state.quality = quality.load ();
+	state.device = device.load ();
+	state.overwrite = overwrite.load ();
+	{
+		std::lock_guard<std::mutex> lock (stateMutex);
+		state.outputDir = outputDirValue;
+	}
+	return state;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::applyState (const State& state)
+{
+	modelIndex.store (clampIndex (state.modelIndex, kModelCount));
+	tracksMask.store (state.tracksMask & kTracksAllMask);
+	quality.store (clampIndex (state.quality, kQualityCount));
+	device.store (clampIndex (state.device, kDeviceCount));
+	overwrite.store (state.overwrite);
+	{
+		std::lock_guard<std::mutex> lock (stateMutex);
+		outputDirValue = state.outputDir;
+	}
+	pushParamsFromPlain ();
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setStateNote (const std::string& note)
+{
+	std::lock_guard<std::mutex> lock (stateMutex);
+	stateNote = note;
+}
+
+//------------------------------------------------------------------------
+std::string StemDeckEffect::lastStateNote () const
+{
+	std::lock_guard<std::mutex> lock (stateMutex);
+	return stateNote;
+}
+
+//------------------------------------------------------------------------
+std::string StemDeckEffect::outputDir () const
+{
+	std::lock_guard<std::mutex> lock (stateMutex);
+	return outputDirValue;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setOutputDir (const std::string& utf8)
+{
+	if (utf8.size () > kMaxOutDirBytes)
+	{
+		setStateNote ("输出目录超过 " + std::to_string (kMaxOutDirBytes) + " 字节，已忽略");
+		return;
+	}
+	if (!isValidUtf8 (reinterpret_cast<const uint8_t*> (utf8.data ()), utf8.size ()))
+	{
+		setStateNote ("输出目录不是合法 UTF-8，已忽略");
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock (stateMutex);
+		outputDirValue = utf8;
+	}
+	setStateNote ("输出目录已更新（随工程状态存盘）");
+	// 让宿主把工程标成「已修改」，否则用户改完目录直接关工程会丢。
+	setDirty (true);
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::editParamFromView (uint32_t paramId, double normalized)
+{
+	const ParamID tag = static_cast<ParamID> (paramId);
+	ParamValue value = normalized;
+	if (!(value >= 0.0)) // 兼挡 NaN
+		value = 0.0;
+	if (value > 1.0)
+		value = 1.0;
+
+	beginEdit (tag);
+	setParamNormalized (tag, value); // 同步处理侧取值与控制器参数值
+	performEdit (tag, value);        // 通知宿主（自动化录制／撤销）
+	endEdit (tag);
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setProgress (double normalized)
+{
+	ParamValue value = normalized;
+	if (!(value >= 0.0))
+		value = 0.0;
+	if (value > 1.0)
+		value = 1.0;
+	setParamNormalized (kParamProgress, value);
+}
+
+//------------------------------------------------------------------------
+tresult StemDeckEffect::writeStateBlock (IBStream* stream)
+{
+	if (!stream)
 		return kResultFalse;
 
-	modelIndex = savedModel;
-	if (modelParam)
-		setParamNormalized (kParamModel, modelParam->toNormalized (static_cast<ParamValue> (modelIndex)));
+	std::vector<uint8_t> bytes;
+	std::string note;
+	if (!encodeState (currentState (), bytes, note))
+	{
+		setStateNote (note);
+		return kResultFalse;
+	}
+
+	int32 written = 0;
+	if (stream->write (bytes.data (), static_cast<int32> (bytes.size ()), &written) != kResultOk ||
+	    written != static_cast<int32> (bytes.size ()))
+	{
+		setStateNote ("写状态块失败（宿主流写入不完整）");
+		return kResultFalse;
+	}
+	setStateNote ("状态已写出（major " + std::to_string (kStateMajor) + "." +
+	              std::to_string (kStateMinor) + "）");
 	return kResultOk;
 }
 
 //------------------------------------------------------------------------
+tresult StemDeckEffect::readStateBlock (IBStream* stream)
+{
+	if (!stream)
+		return kResultFalse;
+
+	// 宿主不给长度，所以分块读到内存再解析；上限防止损坏流吃光内存。
+	std::vector<uint8_t> bytes;
+	uint8_t chunk[4096] = {};
+	for (;;)
+	{
+		int32 got = 0;
+		const tresult result = stream->read (chunk, static_cast<int32> (sizeof (chunk)), &got);
+		if (result != kResultOk || got <= 0)
+			break;
+		if (bytes.size () + static_cast<size_t> (got) > kMaxStateBytes)
+		{
+			setStateNote ("状态块超过 " + std::to_string (kMaxStateBytes) + " 字节上限，判为损坏，已拒绝");
+			return kResultFalse;
+		}
+		bytes.insert (bytes.end (), chunk, chunk + got);
+	}
+
+	if (bytes.empty ())
+	{
+		setStateNote ("状态块为空，已拒绝");
+		return kResultFalse;
+	}
+
+	State state;
+	std::string note;
+	const DecodeStatus status = decodeState (bytes.data (), bytes.size (), state, note);
+	if (status == DecodeStatus::UnsupportedMajor || status == DecodeStatus::Corrupt)
+	{
+		// 显式失败：整块拒绝，参数保持当前值，不做部分应用。
+		setStateNote (note);
+		return kResultFalse;
+	}
+
+	applyState (state);
+	setStateNote (note.empty () ? std::string ("状态已恢复") : note);
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API StemDeckEffect::setState (IBStream* state)
+{
+	return readStateBlock (state);
+}
+
 tresult PLUGIN_API StemDeckEffect::getState (IBStream* state)
 {
-	IBStreamer streamer (state, kLittleEndian);
-	streamer.writeInt32 (kStateVersion);
-	streamer.writeInt32 (modelIndex);
-	return kResultOk;
+	return writeStateBlock (state);
+}
+
+tresult PLUGIN_API StemDeckEffect::setEditorState (IBStream* state)
+{
+	return readStateBlock (state);
+}
+
+tresult PLUGIN_API StemDeckEffect::getEditorState (IBStream* state)
+{
+	return writeStateBlock (state);
+}
+
+tresult PLUGIN_API StemDeckEffect::setComponentState (IBStream* state)
+{
+	return readStateBlock (state);
 }
 
 //------------------------------------------------------------------------
 Steinberg::IPlugView* PLUGIN_API StemDeckEffect::createView (const char* name)
 {
 	if (name && FIDStringsEqual (name, ViewType::kEditor))
-		return new StemDeckView (this, ViewRect (0, 0, kEditorWidth, kEditorHeight));
+		return new StemDeckView (this, this,
+		                         ViewRect (0, 0, StemDeckView::kDesignWidth,
+		                                   StemDeckView::kDesignHeight));
 	return nullptr;
 }
 

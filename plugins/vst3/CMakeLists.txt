@@ -44,6 +44,10 @@ set (stemdeck_sources
     source/stemdeckview.cpp
     source/stemdeckview.h
     source/stemdeckparamids.h
+    source/stemdecktracks.h
+    source/stemdeckhost.h
+    source/stemdeckstate.cpp
+    source/stemdeckstate.h
     source/stemdeckfactory.cpp
     source/version.h
     # 单组件基类不在 SDK 的 sdk 库里（只有示例插件自己编它），得由本目标自己编。
@@ -57,6 +61,45 @@ target_compile_features (StemDeck PUBLIC cxx_std_17)
 target_link_libraries (StemDeck PRIVATE sdk)
 
 if (WIN32)
-    target_link_libraries (StemDeck PRIVATE user32 gdi32)
+    # 编辑器骨架自绘：Win32 + Direct2D/DirectWrite + 文件夹选择对话框（Shell）。
+    target_link_libraries (StemDeck PRIVATE user32 gdi32 d2d1 dwrite ole32 shell32)
     target_compile_options (StemDeck PRIVATE /utf-8)
 endif ()
+
+# ---------------------------------------------------------------------------
+# 无界面单测：状态块编解码 + 取值换算。刻意不链 SDK、不开窗口，
+# 所以可以在没有宿主、没有显示器的机器上直接跑（ctest / 直接执行）。
+# ---------------------------------------------------------------------------
+enable_testing ()
+
+add_executable (stemdeck_state_test
+    tests/state_test.cpp
+    source/stemdeckstate.cpp
+)
+target_include_directories (stemdeck_state_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_state_test PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (stemdeck_state_test PRIVATE /utf-8 /W4)
+endif ()
+add_test (NAME stemdeck_state_test COMMAND stemdeck_state_test)
+
+# ---------------------------------------------------------------------------
+# 无界面冒烟：加载刚构建的插件二进制，核对参数表与状态往返（不开窗口、不建 IPlugView）。
+# 需要 SDK 的 hosting 库来加载 .vst3，所以链 sdk_hosting。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_plugin_smoke_test
+    tests/plugin_smoke_test.cpp
+    source/stemdeckstate.cpp
+    # SDK 不把这两份源编进库（validator／audiohost 都是各自编一份），这里照样各编一份。
+    ${SDK_ROOT}/public.sdk/source/vst/hosting/module_win32.cpp
+    ${SDK_ROOT}/public.sdk/source/common/memorystream.cpp
+)
+target_include_directories (stemdeck_plugin_smoke_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_plugin_smoke_test PRIVATE cxx_std_17)
+target_link_libraries (stemdeck_plugin_smoke_test PRIVATE sdk sdk_hosting)
+if (MSVC)
+    target_compile_options (stemdeck_plugin_smoke_test PRIVATE /utf-8)
+endif ()
+add_dependencies (stemdeck_plugin_smoke_test StemDeck)
+add_test (NAME stemdeck_plugin_smoke_test
+    COMMAND stemdeck_plugin_smoke_test "${CMAKE_BINARY_DIR}/VST3/$<CONFIG>/StemDeck.vst3")
