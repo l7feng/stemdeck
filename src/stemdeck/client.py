@@ -249,11 +249,18 @@ class Client(object):
             if reply.get("event"):
                 self._emit_event(reply)
                 continue
-            if reply.get("id") != req_id:
-                continue
+            reply_id = reply.get("id")
             if reply.get("ok"):
+                if reply_id != req_id:
+                    continue          # 迟到/无法归属的成功应答：不是这个请求的
                 return reply.get("result") or {}
+            if reply_id is not None and reply_id != req_id:
+                continue              # 别的请求的错误（比如心跳 ping），不归我们管
+            # 复审 N3：id 为 None 的错误是服务端在「请求还没解析出来」时回的连接级错误
+            # （单行超上限、JSON 解析失败、协议版本不匹配、握手超时）。不能当没看见——
+            # 这个请求永远等不到应答，客户端会一直挂到超时。直接关连接并把错误抛出去。
             err = reply.get("error") or {}
+            self.close()
             raise ServeError(err.get("code", "error"),
                              err.get("message", "服务返回未知错误"),
                              err.get("hint"))

@@ -939,10 +939,13 @@ class Service(object):
         """启动时清掉上一次被强杀留下的临时目录。
 
         只清「登记过的、且登记它的服务进程已经不在」的目录——别的服务还在用的不动。
+        复审 N2：提交阶段被强杀时，``out_dir`` 里还会留下 ``.stemdeck_commit_*`` 暂存名
+        和 ``.stemdeck_rollback_*`` 备份，它们不在登记里，按 job_id 单独扫一遍。
         """
         rows = self._inflight_read()
         removed = []
         keep = []
+        leftovers = []
         for row in rows:
             tmp_dir = row.get("tmp_dir")
             pid = row.get("pid")
@@ -954,10 +957,57 @@ class Service(object):
             if os.path.isdir(tmp_dir):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 removed.append(tmp_dir)
+            leftovers.extend(self._sweep_commit_leftovers(tmp_dir))
         self._inflight_write(keep)
         if removed:
             self.log.warn("inflight_swept", removed=removed)
+        if leftovers:
+            self.log.warn("commit_leftovers_swept", touched=leftovers)
         return removed
+
+    def _sweep_commit_leftovers(self, tmp_dir):
+        """提交阶段被强杀后的残留：按回滚口径恢复，输出目录不留半成品。
+
+        与 ``_rollback_commit`` 同一口径：
+          * ``.stemdeck_commit_<job_id>_<n>`` 暂存名 → 删掉（这次提交没完成）；
+          * ``<名字>.stemdeck_rollback_<job_id>`` 备份 → 还原成正式文件名
+            （旧文件是被挪开的，不还原就等于把用户的旧产物弄丢了）。
+
+        只动这个 job_id 名下的文件，别的任务（哪怕是活着的服务）不受影响。
+        """
+        out_dir = os.path.dirname(tmp_dir)
+        name = os.path.basename(tmp_dir.rstrip(os.sep))
+        prefix = ".stemdeck_tmp_"
+        if not name.startswith(prefix) or not os.path.isdir(out_dir):
+            return []
+        job_id = name[len(prefix):]
+        if not job_id:
+            return []
+        try:
+            names = sorted(os.listdir(out_dir))
+        except OSError:
+            return []
+        stage_prefix = ".stemdeck_commit_%s_" % job_id
+        backup_suffix = ".stemdeck_rollback_%s" % job_id
+        touched = []
+        for entry in names:
+            full = os.path.join(out_dir, entry)
+            if entry.startswith(stage_prefix):
+                try:
+                    os.remove(full)
+                    touched.append("stage_removed:%s" % entry)
+                except OSError as exc:
+                    self.log.warn("sweep_stage_cleanup_failed", path=full,
+                                  error=str(exc))
+            elif entry.endswith(backup_suffix):
+                final = full[:-len(backup_suffix)]
+                try:
+                    os.replace(full, final)
+                    touched.append("backup_restored:%s" % os.path.basename(final))
+                except OSError as exc:
+                    self.log.warn("sweep_backup_restore_failed", path=full,
+                                  error=str(exc))
+        return touched
 
     def _commit_outputs(self, job, ev):
         """把 worker 写好的产物转正。
@@ -1025,6 +1075,19 @@ class Service(object):
                 self._finish(job, proto.ST_CANCELLED, note="已取消（输出未提交）")
                 return
             raise abort
+
+        # 复审 N1：成功路径必须把备份删掉——否则输出目录里会永久残留一份旧版本
+        # （`<名字>.stemdeck_rollback_<job_id>`），用户看到的是「成功覆盖了却多一个文件」。
+        # 删不掉只记 warn：产物已经正确转正，不能因为清理失败把任务判成失败。
+        for _final, backup in promoted:
+            if not backup:
+                continue
+            try:
+                if os.path.isfile(backup):
+                    os.remove(backup)
+            except OSError as exc:
+                self.log.warn("commit_backup_cleanup_failed", job_id=job.id,
+                              backup=backup, error=str(exc))
 
         job.outputs = [{
             "key": item["key"], "name": name, "path": final,

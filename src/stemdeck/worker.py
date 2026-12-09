@@ -174,7 +174,9 @@ def _release(torch):
 
 
 def _op_info(msg, torch, fftfix):
-    cuda = bool(torch.cuda.is_available())
+    # P3：只看 is_available() 不够——本机实测过 is_available() 为真但 device_count() 为 0
+    # 的环境，这时 get_device_name(0) 会直接抛异常，worker 报不出环境信息。
+    cuda = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
     emit({"event": "info", "req": msg.get("id"), "data": {
         "pid": os.getpid(),
         "python": sys.version.split()[0],

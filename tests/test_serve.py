@@ -1010,6 +1010,133 @@ class TestClientTimeouts(unittest.TestCase):
         self.assertIsNone(cli.sock)
 
 
+class _ScriptedServer(object):
+    """假服务端：按脚本回原始行（测「id 为 None / 不匹配的错误行」客户端怎么处理）。
+
+    script(msg) 返回要发的字节行列表；返回 None 或空列表表示这一条不回。
+    """
+
+    def __init__(self, script):
+        self.script = script
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []
+        self._stop = False
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                conn, _addr = self.sock.accept()
+            except OSError:
+                return
+            self.conns.append(conn)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            rfile = conn.makefile("rb")
+            while True:
+                line = rfile.readline()
+                if not line:
+                    return
+                try:
+                    msg = proto.decode(line)
+                except proto.ProtocolError:
+                    continue
+                for blob in (self.script(msg) or []):
+                    conn.sendall(blob)
+        except OSError:
+            return
+
+    def close(self):
+        self._stop = True
+        for conn in self.conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _hello_reply(msg):
+    return [proto.encode(proto.make_response(msg.get("id"), {
+        "session": "sess-fake", "protocol": proto.PROTOCOL_VERSION,
+        "pid": os.getpid(), "device": "cpu", "idle_timeout": 0.0, "env": {}}))]
+
+
+class TestUnattributedErrors(unittest.TestCase):
+    """复审 N3：服务端回 id 为 None / 不匹配的错误行时，客户端不崩、不挂。"""
+
+    def _client(self, srv, **kwargs):
+        cli = client_mod.Client(host="127.0.0.1", port=srv.port, token="t",
+                                client="test", **kwargs)
+        cli.connect()
+        self.addCleanup(cli.close)
+        return cli
+
+    def test_error_without_id_raises_instead_of_hanging(self):
+        """id 为 None 的错误（服务端还没解析出请求就回的）必须立刻报错并关连接。"""
+        def script(msg):
+            if msg.get("op") == proto.OP_HELLO:
+                return _hello_reply(msg)
+            return [proto.encode(proto.make_error(
+                None, proto.ERR_BAD_REQUEST, "单行超过上限", "把请求拆小"))]
+
+        srv = _ScriptedServer(script)
+        self.addCleanup(srv.close)
+        cli = self._client(srv, timeout=30.0, grace=1.0, heartbeat=60.0)
+        t0 = time.time()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            cli.status()
+        self.assertEqual(ctx.exception.code, proto.ERR_BAD_REQUEST)
+        self.assertNotIsInstance(ctx.exception, client_mod.ServeTimeout)
+        self.assertLess(time.time() - t0, 10, "不能挂到超时才报错")
+        self.assertIsNone(cli.sock, "无法归属的错误之后必须关连接")
+
+    def test_error_with_foreign_id_is_ignored_not_fatal(self):
+        """id 是别的请求号（心跳 ping 的错误）：不崩，按自己的超时收口。"""
+        def script(msg):
+            if msg.get("op") == proto.OP_HELLO:
+                return _hello_reply(msg)
+            return [proto.encode(proto.make_error(
+                "别人的请求号", proto.ERR_INTERNAL, "不是你的"))]
+
+        srv = _ScriptedServer(script)
+        self.addCleanup(srv.close)
+        cli = self._client(srv, timeout=0.5, grace=0.2, heartbeat=60.0)
+        t0 = time.time()
+        with self.assertRaises(client_mod.ServeTimeout):
+            cli.status()
+        self.assertLess(time.time() - t0, 10, "不能永久挂着")
+        self.assertIsNone(cli.sock)
+
+    def test_error_without_id_while_waiting_does_not_hang(self):
+        """wait 期间收到 id 为 None 的错误：同样立刻报错，不等 max_wait。"""
+        def script(msg):
+            if msg.get("op") == proto.OP_HELLO:
+                return _hello_reply(msg)
+            return [proto.encode(proto.make_error(
+                None, proto.ERR_UNSUPPORTED_VERSION, "协议版本不匹配"))]
+
+        srv = _ScriptedServer(script)
+        self.addCleanup(srv.close)
+        cli = self._client(srv, timeout=30.0, grace=1.0, heartbeat=60.0,
+                           max_wait=30.0)
+        t0 = time.time()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            cli.wait("job-x")
+        self.assertEqual(ctx.exception.code, proto.ERR_UNSUPPORTED_VERSION)
+        self.assertLess(time.time() - t0, 10)
+        self.assertIsNone(cli.sock)
+
+
 class TestSlowClient(ServeTestCase):
     """审查 F8：慢客户端（半天不读）最后仍然拿得到 wait 的终态应答。"""
 
@@ -1206,6 +1333,94 @@ class TestOutputCommit(ServeTestCase):
                              "覆盖模式下回滚必须还原旧文件")
         self.assertFalse(os.path.exists(os.path.join(out_dir, "ok_music.wav")))
 
+    def test_successful_overwrite_removes_backup(self):
+        """复审 N1：成功覆盖之后不能留 .stemdeck_rollback_* 备份（旧版本永久残留）。"""
+        out_dir = os.path.join(self.tmp, "commit_out3")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-commit")
+        os.makedirs(tmp_dir, exist_ok=True)
+        old = os.path.join(out_dir, "ok_speech.wav")
+        with open(old, "wb") as fh:
+            fh.write("旧文件".encode("utf-8"))
+        srcs = []
+        for key in ("speech", "music"):
+            path = os.path.join(tmp_dir, "ok_%s.wav" % key)
+            with open(path, "wb") as fh:
+                fh.write(("新-%s" % key).encode("utf-8"))
+            srcs.append(path)
+        svc = self.service()
+        job = self.make_job(svc, job_id="job-commit", out_dir=out_dir, overwrite=True)
+        job.tmp_dir = tmp_dir
+        ev = {"outputs": [{"key": "speech", "name": "ok_speech.wav", "tmp": srcs[0]},
+                          {"key": "music", "name": "ok_music.wav", "tmp": srcs[1]}],
+              "timing": {}}
+
+        svc._commit_outputs(job, ev)
+
+        self.assertEqual(job.state, proto.ST_DONE)
+        left = sorted(os.listdir(out_dir))
+        self.assertEqual(left, ["ok_music.wav", "ok_speech.wav"],
+                         "成功覆盖后输出目录只能有正式文件：%r" % left)
+        self.assertFalse([n for n in left if ".stemdeck_rollback_" in n])
+        with open(old, "rb") as fh:
+            self.assertEqual(fh.read(), "新-speech".encode("utf-8"),
+                             "正式文件必须是新版本")
+
+
+class TestSweepCommitLeftovers(ServeTestCase):
+    """复审 N2：提交阶段被强杀，sweep_inflight 要能把提交暂存名与备份一起收掉。"""
+
+    def _dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        self.assertFalse(proto.is_pid_alive(proc.pid))
+        return proc.pid
+
+    def test_sweep_removes_stage_and_restores_backup(self):
+        out_dir = os.path.join(self.tmp, "sweep_out")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-killed")
+        os.makedirs(tmp_dir, exist_ok=True)
+        stage = os.path.join(out_dir, ".stemdeck_commit_job-killed_0")
+        with open(stage, "wb") as fh:
+            fh.write(b"new")
+        backup = os.path.join(out_dir, "ok_speech.wav.stemdeck_rollback_job-killed")
+        with open(backup, "wb") as fh:
+            fh.write("旧文件".encode("utf-8"))
+        # 别的任务的暂存名不能被误伤
+        other = os.path.join(out_dir, ".stemdeck_commit_job-other_0")
+        with open(other, "wb") as fh:
+            fh.write(b"other")
+
+        svc = self.service()
+        svc._inflight_write([{"pid": self._dead_pid(), "tmp_dir": tmp_dir,
+                              "at": proto.iso_now()}])
+        removed = svc.sweep_inflight()
+
+        self.assertIn(tmp_dir, removed)
+        self.assertFalse(os.path.isdir(tmp_dir), "临时目录必须被清掉")
+        self.assertFalse(os.path.exists(stage), "提交暂存名必须被清掉")
+        self.assertFalse(os.path.exists(backup), "备份不能留在输出目录里")
+        restored = os.path.join(out_dir, "ok_speech.wav")
+        with open(restored, "rb") as fh:
+            self.assertEqual(fh.read(), "旧文件".encode("utf-8"),
+                             "备份必须还原成正式文件名，否则旧产物等于丢了")
+        self.assertTrue(os.path.exists(other), "别的任务的暂存名不能动")
+
+    def test_sweep_keeps_leftovers_of_live_service(self):
+        out_dir = os.path.join(self.tmp, "sweep_out2")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-alive")
+        os.makedirs(tmp_dir, exist_ok=True)
+        stage = os.path.join(out_dir, ".stemdeck_commit_job-alive_0")
+        with open(stage, "wb") as fh:
+            fh.write(b"new")
+
+        svc = self.service()
+        svc._inflight_write([{"pid": os.getpid(), "tmp_dir": tmp_dir,
+                              "at": proto.iso_now()}])
+        svc.sweep_inflight()
+
+        self.assertTrue(os.path.isdir(tmp_dir), "活着的服务的临时目录不能动")
+        self.assertTrue(os.path.exists(stage), "活着的服务的提交暂存名不能动")
+
 
 class TestIdleUnloadVsNewJob(ServeTestCase):
     """审查 F16：等锁期间来了新任务，卸载必须放弃。"""
@@ -1362,6 +1577,9 @@ class Tensor(object):
 class FakeCuda(object):
     def is_available(self):
         return False
+
+    def device_count(self):
+        return 0
 
     def reset_peak_memory_stats(self):
         pass
