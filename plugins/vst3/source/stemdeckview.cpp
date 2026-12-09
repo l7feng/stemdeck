@@ -1,5 +1,10 @@
 //-----------------------------------------------------------------------------
 // StemDeck VST3 壳——编辑器视图实现（Win32 + Direct2D + DirectWrite）。
+//
+// 视觉：S2 设计稿 C「石墨紧凑」——石墨灰底、中性蓝强调、彩色只留在轨道图标；
+// 分组卡片、统一自绘下拉、胶囊按钮、紧凑排版。布局与配色参数与
+// D:\My-Temporary\_scratch\stemdeck-s2\ui 的设计稿一致（820×608 DIP）。
+// 功能与参数逻辑不变：13 个参数、下拉循环、轨道开关、覆盖、浏览、运行/取消、进度只读。
 //-----------------------------------------------------------------------------
 #include "stemdeckview.h"
 
@@ -15,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace StemDeck {
 
@@ -27,30 +33,25 @@ constexpr wchar_t kWindowClass[] = L"StemDeckVst3View";
 constexpr UINT_PTR kRefreshTimerId = 1;
 constexpr UINT kRefreshTimerMs = 250;
 
-//--- 布局常量（单位 DIP）---
-constexpr float kPad = 12.f;
-constexpr float kTitleH = 26.f;
-constexpr float kRowH = 26.f;
-constexpr float kRowGap = 8.f;
-constexpr float kSmallGap = 6.f;
-constexpr float kLabelW = 84.f;
-constexpr float kValueW = 220.f;
-constexpr float kTrackW = 108.f;
-constexpr float kTrackH = 22.f;
-constexpr float kBrowseW = 76.f;
-constexpr float kButtonW = 84.f;
-constexpr float kProgressH = 10.f;
-constexpr float kStatusH = 20.f;
-constexpr float kCorner = 4.f;
-constexpr float kCheckSize = 14.f;
-constexpr float kTextInset = 8.f;
+//--- 设计稿 C「石墨紧凑」主题色 ---
+constexpr UINT32 kColorBg = 0x26282D;
+constexpr UINT32 kColorSurface = 0x2C2F36;
+constexpr UINT32 kColorSurface2 = 0x33373E;
+constexpr UINT32 kColorBorder = 0x3C414A;
+constexpr UINT32 kColorText = 0xE8EAEE;
+constexpr UINT32 kColorDim = 0xA0A6AF;
+constexpr UINT32 kColorFaint = 0x777E88;
+constexpr UINT32 kColorField = 0x282B31;
+constexpr UINT32 kColorFieldBorder = 0x424751;
+constexpr UINT32 kColorAccent = 0x77A9FF;
+constexpr UINT32 kColorAccentInk = 0x0A1020;
+constexpr UINT32 kColorGhost = 0x4B515B;
+constexpr float kCardRadius = 5.f;
+constexpr float kFieldRadius = 4.f;
 
-constexpr UINT32 kColorBg = 0x1E1F22;
-constexpr UINT32 kColorPanel = 0x2A2C31;
-constexpr UINT32 kColorBorder = 0x3C3F46;
-constexpr UINT32 kColorText = 0xE6E6E6;
-constexpr UINT32 kColorDim = 0x8A8D93;
-constexpr UINT32 kColorAccent = 0x4C8DFF;
+// 轨道强调色（彩色只用在图标、图标瓦片与开启状态字上；推子统一中性蓝）。
+constexpr UINT32 kTrackColors[kTrackCount] = {
+    0x4FC7C0, 0x9A8CF8, 0xE8A85A, 0xE8767A, 0x5D9BFF, 0xD9704A, 0x63C08A, 0x9C93B8};
 
 // 窗口类只注册一次；重复注册（多实例）会返回 ERROR_CLASS_ALREADY_EXISTS。
 bool ensureWindowClass ()
@@ -136,6 +137,39 @@ D2D1_RECT_F makeRect (float left, float top, float right, float bottom)
 	rect.right = right;
 	rect.bottom = bottom;
 	return rect;
+}
+
+uint32_t blendColor (uint32_t a, uint32_t b, float t)
+{
+	auto ch = [] (uint32_t v, int shift) { return (v >> shift) & 0xFFu; };
+	auto mix = [t] (uint32_t x, uint32_t y) {
+		return static_cast<uint32_t> (x + (static_cast<float> (y) - static_cast<float> (x)) * t + 0.5f);
+	};
+	const uint32_t r = mix (ch (a, 16), ch (b, 16));
+	const uint32_t g = mix (ch (a, 8), ch (b, 8));
+	const uint32_t bl = mix (ch (a, 0), ch (b, 0));
+	return (r << 16) | (g << 8) | bl;
+}
+
+// 图标用的临时路径（每次绘制创建、画完释放；设备无关，设备丢失不影响）。
+ID2D1PathGeometry* createPath (ID2D1Factory* factory,
+                               const std::function<void (ID2D1GeometrySink*)>& build)
+{
+	if (!factory)
+		return nullptr;
+	ID2D1PathGeometry* geometry = nullptr;
+	if (FAILED (factory->CreatePathGeometry (&geometry)) || !geometry)
+		return nullptr;
+	ID2D1GeometrySink* sink = nullptr;
+	if (FAILED (geometry->Open (&sink)) || !sink)
+	{
+		geometry->Release ();
+		return nullptr;
+	}
+	build (sink);
+	sink->Close ();
+	sink->Release ();
+	return geometry;
 }
 
 } // namespace
@@ -302,11 +336,10 @@ void StemDeckView::ensureFactories ()
 	if (!dwriteFactory)
 		return;
 
-	auto makeFormat = [this] (float sizeDip, DWRITE_TEXT_ALIGNMENT align,
-	                          IDWriteTextFormat** out) {
+	auto makeFormat = [this] (float sizeDip, DWRITE_FONT_WEIGHT weight,
+	                          DWRITE_TEXT_ALIGNMENT align, IDWriteTextFormat** out) {
 		*out = nullptr;
-		if (FAILED (dwriteFactory->CreateTextFormat (L"Microsoft YaHei UI", nullptr,
-		                                             DWRITE_FONT_WEIGHT_NORMAL,
+		if (FAILED (dwriteFactory->CreateTextFormat (L"Microsoft YaHei UI", nullptr, weight,
 		                                             DWRITE_FONT_STYLE_NORMAL,
 		                                             DWRITE_FONT_STRETCH_NORMAL, sizeDip, L"zh-cn",
 		                                             out)))
@@ -320,26 +353,46 @@ void StemDeckView::ensureFactories ()
 	};
 
 	if (!fontTitle)
-		makeFormat (15.f, DWRITE_TEXT_ALIGNMENT_LEADING, &fontTitle);
+		makeFormat (17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+		            &fontTitle);
+	if (!fontSection)
+		makeFormat (10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+		            &fontSection);
 	if (!fontBody)
-		makeFormat (13.f, DWRITE_TEXT_ALIGNMENT_LEADING, &fontBody);
-	if (!fontSmall)
-		makeFormat (11.f, DWRITE_TEXT_ALIGNMENT_LEADING, &fontSmall);
+		makeFormat (13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &fontBody);
+	if (!fontValue)
+		makeFormat (13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &fontValue);
+	if (!fontTiny)
+		makeFormat (10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &fontTiny);
+	if (!fontStatus)
+		makeFormat (11.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &fontStatus);
 	if (!fontButton)
-		makeFormat (13.f, DWRITE_TEXT_ALIGNMENT_CENTER, &fontButton);
+		makeFormat (13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, &fontButton);
+	if (!fontPercent)
+		makeFormat (11.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, &fontPercent);
+	if (!fontChip)
+		makeFormat (10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &fontChip);
 }
 
 //------------------------------------------------------------------------
-void StemDeckView::createBrushes ()
+ID2D1SolidColorBrush* StemDeckView::brush (uint32_t rgb, float alpha)
 {
 	if (!renderTarget)
-		return;
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorBg), &brushBg);
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorPanel), &brushPanel);
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorBorder), &brushBorder);
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorText), &brushText);
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorDim), &brushDim);
-	renderTarget->CreateSolidColorBrush (D2D1::ColorF (kColorAccent), &brushAccent);
+		return nullptr;
+	const float clamped = std::min (1.f, std::max (0.f, alpha));
+	const uint32_t a = static_cast<uint32_t> (std::lround (clamped * 255.f));
+	const uint64_t key = (static_cast<uint64_t> (rgb) << 8) | a;
+	for (const auto& entry : brushCache)
+	{
+		if (entry.first == key)
+			return entry.second;
+	}
+	ID2D1SolidColorBrush* created = nullptr;
+	renderTarget->CreateSolidColorBrush (D2D1::ColorF (rgb, static_cast<float> (a) / 255.f),
+	                                     &created);
+	if (created)
+		brushCache.emplace_back (key, created);
+	return created;
 }
 
 //------------------------------------------------------------------------
@@ -368,43 +421,19 @@ bool StemDeckView::ensureRenderTarget ()
 		renderTarget = nullptr;
 		return false;
 	}
-	createBrushes ();
 	return true;
 }
 
 //------------------------------------------------------------------------
 void StemDeckView::releaseDeviceResources ()
 {
-	if (brushBg)
+	for (auto& entry : brushCache)
 	{
-		brushBg->Release ();
-		brushBg = nullptr;
+		if (entry.second)
+			entry.second->Release ();
 	}
-	if (brushPanel)
-	{
-		brushPanel->Release ();
-		brushPanel = nullptr;
-	}
-	if (brushBorder)
-	{
-		brushBorder->Release ();
-		brushBorder = nullptr;
-	}
-	if (brushText)
-	{
-		brushText->Release ();
-		brushText = nullptr;
-	}
-	if (brushDim)
-	{
-		brushDim->Release ();
-		brushDim = nullptr;
-	}
-	if (brushAccent)
-	{
-		brushAccent->Release ();
-		brushAccent = nullptr;
-	}
+	brushCache.clear ();
+
 	if (renderTarget)
 	{
 		renderTarget->Release ();
@@ -422,20 +451,45 @@ void StemDeckView::releaseAll ()
 		fontTitle->Release ();
 		fontTitle = nullptr;
 	}
+	if (fontSection)
+	{
+		fontSection->Release ();
+		fontSection = nullptr;
+	}
 	if (fontBody)
 	{
 		fontBody->Release ();
 		fontBody = nullptr;
 	}
-	if (fontSmall)
+	if (fontValue)
 	{
-		fontSmall->Release ();
-		fontSmall = nullptr;
+		fontValue->Release ();
+		fontValue = nullptr;
+	}
+	if (fontTiny)
+	{
+		fontTiny->Release ();
+		fontTiny = nullptr;
+	}
+	if (fontStatus)
+	{
+		fontStatus->Release ();
+		fontStatus = nullptr;
 	}
 	if (fontButton)
 	{
 		fontButton->Release ();
 		fontButton = nullptr;
+	}
+	if (fontPercent)
+	{
+		fontPercent->Release ();
+		fontPercent = nullptr;
+	}
+	if (fontChip)
+	{
+		fontChip->Release ();
+		fontChip = nullptr;
 	}
 	if (dwriteFactory)
 	{
@@ -486,6 +540,7 @@ void StemDeckView::refreshScale ()
 //------------------------------------------------------------------------
 void StemDeckView::layout ()
 {
+	// 设计稿为固定 820×608；宿主按 getSize 给窗口，缩放只改渲染目标 DPI。
 	float widthDip = static_cast<float> (kDesignWidth);
 	float heightDip = static_cast<float> (kDesignHeight);
 	if (hwnd)
@@ -504,9 +559,7 @@ void StemDeckView::layout ()
 	layoutScale = scale;
 
 	items.clear ();
-	const float right = widthDip - kPad;
-	const float valueLeft = kPad + kLabelW;
-	float y = kPad;
+	const UiText& text = uiText ();
 
 	auto add = [this] (ItemKind kind, const D2D1_RECT_F& rect, uint32_t paramId,
 	                   const std::wstring& text) {
@@ -517,118 +570,311 @@ void StemDeckView::layout ()
 		item.text = text;
 		items.push_back (item);
 	};
-	// 标题
-	const UiText& text = uiText ();
-	add (ItemKind::Title, makeRect (kPad, y, right, y + kTitleH), 0, utf8ToWide (text.viewTitle));
-	y += kTitleH + kRowGap;
 
-	// 引擎
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	// 引擎卡：模型 / 质量 / 设备 / 覆盖同名输出
+	add (ItemKind::ParamBox, makeRect (28, 120, 256, 156), kParamModel,
 	     utf8ToWide (text.labelModel));
-	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH), kParamModel,
-	     L"");
-	y += kRowH + kRowGap;
+	add (ItemKind::ParamBox, makeRect (268, 120, 458, 156), kParamQuality,
+	     utf8ToWide (text.labelQuality));
+	add (ItemKind::ParamBox, makeRect (470, 120, 622, 156), kParamDevice,
+	     utf8ToWide (text.labelDevice));
+	add (ItemKind::OverwriteSwitch, makeRect (634, 120, 792, 156), kParamOverwrite,
+	     utf8ToWide (text.labelOverwrite));
 
-	// 轨道：8 个开关，4 个一行；不属于当前引擎的置灰。
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelTracks));
+	// 轨道卡：4×2，顺序＝参数 ID 顺序
+	for (size_t i = 0; i < kTrackCount; ++i)
 	{
-		float cellX = valueLeft;
-		float cellY = y;
-		for (size_t i = 0; i < kTrackCount; ++i)
-		{
-			if (i > 0 && i % 4 == 0)
-			{
-				cellX = valueLeft;
-				cellY += kTrackH + kSmallGap;
-			}
-			add (ItemKind::Toggle, makeRect (cellX, cellY, cellX + kTrackW, cellY + kTrackH),
-			     trackParamId (i), utf8ToWide (text.trackValues[i]));
-			cellX += kTrackW + kSmallGap;
-		}
-		y = cellY + kTrackH + kRowGap;
+		const float x = 28.f + static_cast<float> (i % 4) * 193.f;
+		const float y = 222.f + static_cast<float> (i / 4) * 74.f;
+		add (ItemKind::TrackCard, makeRect (x, y, x + 185.f, y + 66.f), trackParamId (i),
+		     utf8ToWide (text.trackValues[i]));
 	}
 
-	// 质量
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelQuality));
-	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH),
-	     kParamQuality, L"");
-	y += kRowH + kRowGap;
-
-	// 设备
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelDevice));
-	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH), kParamDevice,
-	     L"");
-	y += kRowH + kRowGap;
-
-	// 覆盖同名输出
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelOverwrite));
-	add (ItemKind::Toggle, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH),
-	     kParamOverwrite, utf8ToWide (text.labelOverwrite));
-	y += kRowH + kRowGap;
-
-	// 输出目录
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelOutputDir));
-	add (ItemKind::PathBox,
-	     makeRect (valueLeft, y, right - kBrowseW - kSmallGap, y + kRowH), 0, L"");
-	add (ItemKind::Button, makeRect (right - kBrowseW, y, right, y + kRowH), 0,
-	     utf8ToWide (text.buttonBrowse));
-	y += kRowH + kRowGap;
-
-	// 输入音频（M3：手动选；宿主取音频在后续里程碑）
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
-	     utf8ToWide (text.labelInput));
-	add (ItemKind::InputBox,
-	     makeRect (valueLeft, y, right - kBrowseW - kSmallGap, y + kRowH), 0, L"");
-	add (ItemKind::Button, makeRect (right - kBrowseW, y, right, y + kRowH), 0,
-	     utf8ToWide (text.buttonBrowse));
+	// 输入与输出
+	add (ItemKind::Label, makeRect (28, 420, 92, 456), 0, utf8ToWide (text.labelOutputDir));
+	add (ItemKind::PathBox, makeRect (92, 420, 708, 456), 0, L"");
+	add (ItemKind::Button, makeRect (716, 420, 792, 456), 0, utf8ToWide (text.buttonBrowse));
+	add (ItemKind::Label, makeRect (28, 464, 92, 500), 0, utf8ToWide (text.labelInput));
+	add (ItemKind::InputBox, makeRect (92, 464, 708, 500), 0, L"");
+	add (ItemKind::Button, makeRect (716, 464, 792, 500), 0, utf8ToWide (text.buttonBrowse));
 	items.back ().forInput = true;
-	y += kRowH + kRowGap;
 
-	// 运行／取消 + 进度条
-	add (ItemKind::RunButton, makeRect (kPad, y, kPad + kButtonW, y + kRowH), 0,
-	     utf8ToWide (text.buttonRun));
-	add (ItemKind::CancelButton, makeRect (kPad + kButtonW + kSmallGap, y,
-	                                       kPad + 2 * kButtonW + kSmallGap, y + kRowH),
-	     0, utf8ToWide (text.buttonCancel));
-	add (ItemKind::Progress,
-	     makeRect (kPad + 2 * kButtonW + 2 * kSmallGap, y + (kRowH - kProgressH) / 2.f, right,
-	               y + (kRowH + kProgressH) / 2.f),
-	     kParamProgress, L"");
-	y += kRowH + kSmallGap;
-	add (ItemKind::Status, makeRect (kPad, y, right, y + kStatusH), 0, L"");
+	// 底部：运行 / 取消 / 进度（含标签与百分比）/ 状态行
+	add (ItemKind::RunButton, makeRect (16, 524, 112, 564), 0, utf8ToWide (text.buttonRun));
+	add (ItemKind::CancelButton, makeRect (120, 524, 216, 564), 0,
+	     utf8ToWide (text.buttonCancel));
+	add (ItemKind::Progress, makeRect (238, 524, 804, 564), kParamProgress, L"");
+	add (ItemKind::Status, makeRect (34, 570, 804, 594), 0, L"");
 }
 
 //------------------------------------------------------------------------
 void StemDeckView::drawText (const std::wstring& text, const D2D1_RECT_F& rect,
-                             IDWriteTextFormat* format, ID2D1Brush* brush)
+                             IDWriteTextFormat* format, uint32_t rgb, float alpha)
 {
-	if (!renderTarget || !format || !brush || text.empty ())
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !format || !b || text.empty ())
 		return;
-	renderTarget->DrawText (text.c_str (), static_cast<UINT32> (text.size ()), format, &rect, brush,
+	renderTarget->DrawText (text.c_str (), static_cast<UINT32> (text.size ()), format, &rect, b,
 	                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 //------------------------------------------------------------------------
-void StemDeckView::fillRound (const D2D1_RECT_F& rect, ID2D1Brush* brush)
+void StemDeckView::fillRound (const D2D1_RECT_F& rect, float radius, uint32_t rgb, float alpha)
 {
-	if (!renderTarget || !brush)
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !b)
 		return;
-	const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect (rect, kCorner, kCorner);
-	renderTarget->FillRoundedRectangle (&rounded, brush);
+	const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect (rect, radius, radius);
+	renderTarget->FillRoundedRectangle (&rounded, b);
 }
 
 //------------------------------------------------------------------------
-void StemDeckView::strokeRound (const D2D1_RECT_F& rect, ID2D1Brush* brush)
+void StemDeckView::strokeRound (const D2D1_RECT_F& rect, float radius, uint32_t rgb, float alpha,
+                                float width)
 {
-	if (!renderTarget || !brush)
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !b)
 		return;
-	const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect (rect, kCorner, kCorner);
-	renderTarget->DrawRoundedRectangle (&rounded, brush, 1.f, nullptr);
+	const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect (rect, radius, radius);
+	renderTarget->DrawRoundedRectangle (&rounded, b, width);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::line (float x0, float y0, float x1, float y1, uint32_t rgb, float alpha,
+                         float width)
+{
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !b)
+		return;
+	renderTarget->DrawLine (D2D1::Point2F (x0, y0), D2D1::Point2F (x1, y1), b, width);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::ellipse (float cx, float cy, float rx, float ry, uint32_t rgb, float alpha,
+                            float width)
+{
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !b)
+		return;
+	const D2D1_ELLIPSE e = D2D1::Ellipse (D2D1::Point2F (cx, cy), rx, ry);
+	renderTarget->DrawEllipse (&e, b, width);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::fillEllipse (float cx, float cy, float rx, float ry, uint32_t rgb, float alpha)
+{
+	ID2D1SolidColorBrush* b = brush (rgb, alpha);
+	if (!renderTarget || !b)
+		return;
+	const D2D1_ELLIPSE e = D2D1::Ellipse (D2D1::Point2F (cx, cy), rx, ry);
+	renderTarget->FillEllipse (&e, b);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::drawChevron (float cx, float cy, uint32_t rgb, float alpha)
+{
+	line (cx - 4, cy - 2, cx, cy + 2, rgb, alpha, 1.4f);
+	line (cx, cy + 2, cx + 4, cy - 2, rgb, alpha, 1.4f);
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb, float alpha)
+{
+	if (!renderTarget || trackIndex >= kTrackCount)
+		return;
+
+	const float w = 1.55f;
+	switch (trackIndex)
+	{
+		case 0: // 语音：话筒
+		{
+			const D2D1_ROUNDED_RECT cap =
+			    D2D1::RoundedRect (makeRect (cx - 4, cy - 9.5f, cx + 4, cy + 1), 4, 4);
+			ID2D1SolidColorBrush* b = brush (rgb, alpha);
+			if (b)
+				renderTarget->DrawRoundedRectangle (&cap, b, w);
+			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				s->BeginFigure (D2D1::Point2F (cx - 6, cy - 2), D2D1_FIGURE_BEGIN_HOLLOW);
+				D2D1_ARC_SEGMENT arc {};
+				arc.point = D2D1::Point2F (cx + 6, cy - 2);
+				arc.size = D2D1::SizeF (6, 6);
+				arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+				arc.arcSize = D2D1_ARC_SIZE_SMALL;
+				s->AddArc (&arc);
+				s->EndFigure (D2D1_FIGURE_END_OPEN);
+			});
+			if (pg)
+			{
+				renderTarget->DrawGeometry (pg, brush (rgb, alpha), w);
+				pg->Release ();
+			}
+			line (cx, cy + 4, cx, cy + 8, rgb, alpha, w);
+			line (cx - 4.5f, cy + 8, cx + 4.5f, cy + 8, rgb, alpha, w);
+			break;
+		}
+		case 1: // 音乐：音符
+		{
+			line (cx + 3, cy - 9, cx + 3, cy + 5, rgb, alpha, w);
+			fillEllipse (cx + 0.5f, cy + 5.5f, 3.2f, 2.3f, rgb, alpha);
+			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				s->BeginFigure (D2D1::Point2F (cx + 3, cy - 9), D2D1_FIGURE_BEGIN_HOLLOW);
+				s->AddBezier (D2D1::BezierSegment (D2D1::Point2F (cx + 8.5f, cy - 8),
+				                                   D2D1::Point2F (cx + 9, cy - 4.5f),
+				                                   D2D1::Point2F (cx + 5.5f, cy - 2.5f)));
+				s->EndFigure (D2D1_FIGURE_END_OPEN);
+			});
+			if (pg)
+			{
+				renderTarget->DrawGeometry (pg, brush (rgb, alpha), 1.7f);
+				pg->Release ();
+			}
+			break;
+		}
+		case 2: // 音效：四角星
+		{
+			ID2D1PathGeometry* star = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				s->BeginFigure (D2D1::Point2F (cx, cy - 9), D2D1_FIGURE_BEGIN_FILLED);
+				s->AddLine (D2D1::Point2F (cx + 2.2f, cy - 2.2f));
+				s->AddLine (D2D1::Point2F (cx + 9, cy));
+				s->AddLine (D2D1::Point2F (cx + 2.2f, cy + 2.2f));
+				s->AddLine (D2D1::Point2F (cx, cy + 9));
+				s->AddLine (D2D1::Point2F (cx - 2.2f, cy + 2.2f));
+				s->AddLine (D2D1::Point2F (cx - 9, cy));
+				s->AddLine (D2D1::Point2F (cx - 2.2f, cy - 2.2f));
+				s->EndFigure (D2D1_FIGURE_END_CLOSED);
+			});
+			if (star)
+			{
+				renderTarget->FillGeometry (star, brush (rgb, alpha));
+				star->Release ();
+			}
+			fillEllipse (cx + 6.5f, cy - 6.5f, 1.3f, 1.3f, rgb, alpha * 0.9f);
+			break;
+		}
+		case 3: // 人声：人形
+		{
+			ellipse (cx, cy - 4.8f, 3.3f, 3.3f, rgb, alpha, w);
+			ID2D1PathGeometry* pg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				s->BeginFigure (D2D1::Point2F (cx - 6.5f, cy + 7), D2D1_FIGURE_BEGIN_HOLLOW);
+				D2D1_ARC_SEGMENT arc {};
+				arc.point = D2D1::Point2F (cx + 6.5f, cy + 7);
+				arc.size = D2D1::SizeF (7, 6.2f);
+				arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+				arc.arcSize = D2D1_ARC_SIZE_SMALL;
+				s->AddArc (&arc);
+				s->EndFigure (D2D1_FIGURE_END_OPEN);
+			});
+			if (pg)
+			{
+				renderTarget->DrawGeometry (pg, brush (rgb, alpha), w);
+				pg->Release ();
+			}
+			break;
+		}
+		case 4: // 伴奏：波形
+		{
+			const float xs[5] = {-8, -4, 0, 4, 8};
+			const float hs[5] = {8, 16, 22, 12, 7};
+			for (int i = 0; i < 5; ++i)
+				fillRound (makeRect (cx + xs[i] - 1.2f, cy - hs[i] / 2, cx + xs[i] + 1.2f,
+				                     cy + hs[i] / 2),
+				           1.2f, rgb, alpha);
+			break;
+		}
+		case 5: // 鼓：俯视小鼓
+		{
+			ellipse (cx, cy + 1.5f, 7.2f, 7.2f, rgb, alpha, 1.45f);
+			ellipse (cx, cy + 1.5f, 4.2f, 4.2f, rgb, alpha * 0.75f, 1.2f);
+			line (cx - 9, cy - 9.5f, cx - 1.2f, cy - 5.2f, rgb, alpha, 1.7f);
+			line (cx + 9, cy - 9.5f, cx + 1.2f, cy - 5.2f, rgb, alpha, 1.7f);
+			break;
+		}
+		case 6: // 贝斯：音箱
+		{
+			strokeRound (makeRect (cx - 8.5f, cy - 6, cx - 3, cy + 6), 1.5f, rgb, alpha, 1.45f);
+			ID2D1PathGeometry* cone = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+				s->BeginFigure (D2D1::Point2F (cx - 3, cy - 2), D2D1_FIGURE_BEGIN_HOLLOW);
+				s->AddLine (D2D1::Point2F (cx + 2, cy - 6));
+				s->AddLine (D2D1::Point2F (cx + 2, cy + 6));
+				s->AddLine (D2D1::Point2F (cx - 3, cy + 2));
+				s->EndFigure (D2D1_FIGURE_END_CLOSED);
+			});
+			if (cone)
+			{
+				renderTarget->DrawGeometry (cone, brush (rgb, alpha), 1.45f);
+				cone->Release ();
+			}
+			for (float rr : {3.f, 4.8f})
+			{
+				ID2D1PathGeometry* arcPg = createPath (d2dFactory, [&] (ID2D1GeometrySink* s) {
+					s->BeginFigure (D2D1::Point2F (cx + 4.5f, cy - rr),
+					                D2D1_FIGURE_BEGIN_HOLLOW);
+					D2D1_ARC_SEGMENT arc {};
+					arc.point = D2D1::Point2F (cx + 4.5f, cy + rr);
+					arc.size = D2D1::SizeF (rr, rr);
+					arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+					arc.arcSize = D2D1_ARC_SIZE_SMALL;
+					s->AddArc (&arc);
+					s->EndFigure (D2D1_FIGURE_END_OPEN);
+				});
+				if (arcPg)
+				{
+					renderTarget->DrawGeometry (arcPg, brush (rgb, alpha * 0.75f), 1.3f);
+					arcPg->Release ();
+				}
+			}
+			break;
+		}
+		default: // 其他：三点
+		{
+			for (float dx : {-6.f, 0.f, 6.f})
+				fillEllipse (cx + dx, cy, 1.7f, 1.7f, rgb, alpha);
+			break;
+		}
+	}
+}
+
+//------------------------------------------------------------------------
+void StemDeckView::drawChrome ()
+{
+	// 头部：logo + 标题 + 副标题 + VST3 徽标 + 分隔线
+	fillRound (makeRect (16, 20, 46, 50), 8.f, kColorAccent);
+	const float barsX[4] = {23.5f, 28.5f, 33.5f, 38.5f};
+	const float barsH[4] = {9.f, 16.f, 12.f, 7.f};
+	for (int i = 0; i < 4; ++i)
+	{
+		fillRound (makeRect (barsX[i] - 1.3f, 35.f - barsH[i] / 2.f, barsX[i] + 1.3f,
+		                     35.f + barsH[i] / 2.f),
+		           1.3f, 0xFFFFFF, 0.92f);
+	}
+
+	const UiText& text = uiText ();
+	drawText (utf8ToWide (text.windowTitle), makeRect (56, 10, 520, 38), fontTitle, kColorText);
+	drawText (utf8ToWide (text.viewTitle), makeRect (56, 36, 520, 58), fontTiny, kColorDim);
+
+	fillRound (makeRect (746, 25, 804, 47), 11.f, kColorField, 0.6f);
+	strokeRound (makeRect (746, 25, 804, 47), 11.f, kColorBorder, 0.9f);
+	drawText (L"VST3", makeRect (746, 25, 804, 47), fontChip, kColorDim);
+	line (16, 64, 804, 64, kColorBorder, 0.5f);
+
+	// 三张分组卡：背景 + 1px 细描边
+	const D2D1_RECT_F cards[3] = {
+	    makeRect (16, 72, 804, 172), makeRect (16, 184, 804, 374), makeRect (16, 386, 804, 512)};
+	for (const D2D1_RECT_F& card : cards)
+	{
+		fillRound (card, kCardRadius, kColorSurface);
+		strokeRound (card, kCardRadius, kColorBorder, 1.f);
+	}
+
+	// 分组标题：左侧强调色小竖条 + 标题文字
+	const float tops[3] = {72.f, 184.f, 386.f};
+	const char* titles[3] = {text.sectionEngine, text.sectionTracks, text.sectionIo};
+	for (int i = 0; i < 3; ++i)
+	{
+		fillRound (makeRect (28, tops[i] + 10, 31, tops[i] + 22), 1.5f, kColorAccent, 0.95f);
+		drawText (utf8ToWide (titles[i]), makeRect (38, tops[i] + 5, 238, tops[i] + 26),
+		          fontSection, kColorDim);
+	}
 }
 
 //------------------------------------------------------------------------
@@ -692,110 +938,197 @@ void StemDeckView::drawItem (const Item& item)
 {
 	switch (item.kind)
 	{
-		case ItemKind::Title:
-			drawText (item.text, item.rect, fontTitle, brushText);
-			break;
-
 		case ItemKind::Label:
-			drawText (item.text, item.rect, fontBody, brushDim);
+			drawText (item.text, item.rect, fontValue, kColorDim);
 			break;
 
 		case ItemKind::ParamBox:
 		{
-			fillRound (item.rect, brushPanel);
-			strokeRound (item.rect, brushBorder);
-			std::wstring value = paramText (item.paramId);
-			// 「未接服务」的标记已经写在质量档位的取值文案里（见 stemdeckstrings.cpp），这里不再追加。
-			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
-			                                       item.rect.right - kTextInset, item.rect.bottom);
-			drawText (value, textRect, fontBody, brushText);
+			drawText (item.text, makeRect (item.rect.left, item.rect.top - 14, item.rect.right,
+			                               item.rect.top - 2),
+			          fontTiny, kColorDim);
+			fillRound (item.rect, kFieldRadius, kColorField);
+			strokeRound (item.rect, kFieldRadius, kColorFieldBorder, 1.f);
+			const std::wstring value = paramText (item.paramId);
+			drawText (value, makeRect (item.rect.left + 12, item.rect.top, item.rect.right - 28,
+			                           item.rect.bottom),
+			          fontValue, kColorText);
+			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
+			drawChevron (item.rect.right - 17, cy, kColorDim, 1.f);
 			break;
 		}
 
-		case ItemKind::Toggle:
+		case ItemKind::OverwriteSwitch:
 		{
+			drawText (item.text, makeRect (item.rect.left, item.rect.top - 14, item.rect.right,
+			                               item.rect.top - 2),
+			          fontTiny, kColorDim);
+			const bool on = indexFromNormalized (paramNormalized (item.paramId), 2) != 0;
+			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
+			const D2D1_RECT_F track =
+			    makeRect (item.rect.left, cy - 12, item.rect.left + 44, cy + 12);
+			fillRound (track, 12.f, on ? kColorAccent : kColorField, on ? 0.9f : 1.f);
+			strokeRound (track, 12.f, on ? kColorAccent : kColorFieldBorder, 1.f);
+			const float knobX = on ? track.right - 12.f : track.left + 12.f;
+			fillEllipse (knobX, cy, 9.f, 9.f, on ? kColorAccentInk : 0x878D97, 0.95f);
+			const std::wstring state =
+			    utf8ToWide (on ? uiText ().overwriteOn : uiText ().overwriteOff);
+			drawText (state, makeRect (track.right + 10, cy - 9, item.rect.right, cy + 9),
+			          fontValue, on ? kColorText : kColorDim);
+			break;
+		}
+
+		case ItemKind::TrackCard:
+		{
+			const size_t index = static_cast<size_t> (item.paramId - kParamTrackFirst);
+			if (index >= kTrackCount)
+				break;
+			const uint32_t color = kTrackColors[index];
 			const bool on = indexFromNormalized (paramNormalized (item.paramId), 2) != 0;
 			const bool enabled = trackBelongsToCurrentModel (item.paramId);
-			const float boxTop = item.rect.top + (item.rect.bottom - item.rect.top - kCheckSize) / 2.f;
-			const D2D1_RECT_F box =
-			    makeRect (item.rect.left, boxTop, item.rect.left + kCheckSize, boxTop + kCheckSize);
-			fillRound (box, on ? static_cast<ID2D1Brush*> (brushAccent)
-			                   : static_cast<ID2D1Brush*> (brushPanel));
-			strokeRound (box, brushBorder);
-			const D2D1_RECT_F textRect =
-			    makeRect (box.right + kSmallGap, item.rect.top, item.rect.right, item.rect.bottom);
-			drawText (item.text, textRect, fontBody, enabled ? brushText : brushDim);
+
+			fillRound (item.rect, kCardRadius, kColorSurface);
+			strokeRound (item.rect, kCardRadius, kColorBorder, 1.f);
+
+			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
+			const D2D1_RECT_F tile =
+			    makeRect (item.rect.left + 10, cy - 15, item.rect.left + 40, cy + 15);
+			if (enabled)
+			{
+				fillRound (tile, 7.f, color, on ? 0.16f : 0.10f);
+				strokeRound (tile, 7.f, color, on ? 0.5f : 0.3f);
+				drawIcon (index, (tile.left + tile.right) / 2.f, cy, color, on ? 1.f : 0.55f);
+			}
+			else
+			{
+				fillRound (tile, 7.f, kColorSurface2, 1.f);
+				strokeRound (tile, 7.f, kColorBorder, 0.9f);
+				drawIcon (index, (tile.left + tile.right) / 2.f, cy, kColorFaint, 0.85f);
+			}
+
+			const float textLeft = tile.right + 10.f;
+			drawText (item.text,
+			          makeRect (textLeft, item.rect.top + 9, item.rect.right - 32,
+			                    item.rect.top + 35),
+			          fontBody, enabled ? (on ? kColorText : kColorDim) : kColorFaint);
+			const std::wstring state = utf8ToWide (
+			    enabled ? (on ? uiText ().overwriteOn : uiText ().overwriteOff)
+			            : uiText ().stateUnavailable);
+			drawText (state,
+			          makeRect (textLeft, item.rect.top + 33, item.rect.right - 32,
+			                    item.rect.top + 55),
+			          fontTiny, enabled ? (on ? color : kColorFaint) : kColorFaint,
+			          (on && enabled) ? 0.95f : 0.9f);
+
+			// 竖向推子观感（纯视觉，不代表连续值；C 版统一用中性蓝）
+			const float fx = item.rect.right - 18.f;
+			const float gTop = item.rect.top + 13.f;
+			const float gBot = item.rect.bottom - 13.f;
+			fillRound (makeRect (fx - 2, gTop, fx + 2, gBot), 2.f, 0x000000, 0.32f);
+			const float thumbH = 7.f;
+			const bool active = enabled && on;
+			const float thumbY = active ? gTop + 2.f : gBot - thumbH - 2.f;
+			if (active)
+			{
+				fillRound (makeRect (fx - 2, thumbY + thumbH / 2, fx + 2, gBot), 2.f,
+				           kColorAccent, 0.55f);
+			}
+			const D2D1_RECT_F thumb = makeRect (fx - 7, thumbY, fx + 7, thumbY + thumbH);
+			const uint32_t thumbColor =
+			    enabled ? (active ? kColorAccent : kColorGhost) : 0x3C4048;
+			fillRound (thumb, 3.5f, thumbColor, 1.f);
+			strokeRound (thumb, 3.5f, 0x000000, 0.35f);
 			break;
 		}
 
 		case ItemKind::PathBox:
 		{
-			fillRound (item.rect, brushPanel);
-			strokeRound (item.rect, brushBorder);
+			fillRound (item.rect, kFieldRadius, kColorField);
+			strokeRound (item.rect, kFieldRadius, kColorFieldBorder, 1.f);
 			std::wstring path = host ? utf8ToWide (host->outputDir ()) : std::wstring ();
-			if (path.empty ())
+			const bool empty = path.empty ();
+			if (empty)
 				path = utf8ToWide (uiText ().placeholderOutputDir);
-			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
-			                                       item.rect.right - kTextInset, item.rect.bottom);
-			drawText (path, textRect, fontSmall, brushText);
+			drawText (path, makeRect (item.rect.left + 10, item.rect.top, item.rect.right - 10,
+			                          item.rect.bottom),
+			          fontTiny, empty ? kColorFaint : kColorDim);
 			break;
 		}
 
 		case ItemKind::InputBox:
 		{
-			fillRound (item.rect, brushPanel);
-			strokeRound (item.rect, brushBorder);
+			fillRound (item.rect, kFieldRadius, kColorField);
+			strokeRound (item.rect, kFieldRadius, kColorFieldBorder, 1.f);
 			std::wstring path = host ? utf8ToWide (host->inputPath ()) : std::wstring ();
-			if (path.empty ())
+			const bool empty = path.empty ();
+			if (empty)
 				path = utf8ToWide (uiText ().placeholderInput);
-			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
-			                                       item.rect.right - kTextInset, item.rect.bottom);
-			drawText (path, textRect, fontSmall, brushText);
+			drawText (path, makeRect (item.rect.left + 10, item.rect.top, item.rect.right - 10,
+			                          item.rect.bottom),
+			          fontTiny, empty ? kColorFaint : kColorDim);
 			break;
 		}
 
 		case ItemKind::Button:
-			fillRound (item.rect, brushPanel);
-			strokeRound (item.rect, brushAccent);
-			drawText (item.text, item.rect, fontButton, brushText);
+			fillRound (item.rect, 18.f, kColorSurface2, 0.55f);
+			strokeRound (item.rect, 18.f, kColorFieldBorder, 1.f);
+			drawText (item.text, item.rect, fontButton, kColorText);
 			break;
 
 		case ItemKind::RunButton:
 		{
 			const bool busy = host && host->taskRunning ();
-			fillRound (item.rect, busy ? brushPanel : brushAccent);
-			strokeRound (item.rect, brushBorder);
-			drawText (item.text, item.rect, fontButton, busy ? brushDim : brushText);
+			fillRound (item.rect, 20.f, busy ? kColorSurface : kColorAccent);
+			strokeRound (item.rect, 20.f,
+			             busy ? kColorGhost : blendColor (kColorAccent, 0xFFFFFF, 0.3f), 0.45f);
+			drawText (item.text, item.rect, fontButton,
+			          busy ? kColorFaint : kColorAccentInk);
 			break;
 		}
 
 		case ItemKind::CancelButton:
 		{
 			const bool busy = host && host->taskRunning ();
-			fillRound (item.rect, brushPanel);
-			strokeRound (item.rect, busy ? brushAccent : brushBorder);
-			drawText (item.text, item.rect, fontButton, busy ? brushText : brushDim);
+			fillRound (item.rect, 20.f, kColorSurface, 0.4f);
+			strokeRound (item.rect, 20.f, busy ? kColorAccent : kColorGhost, 0.9f);
+			drawText (item.text, item.rect, fontButton, busy ? kColorText : kColorDim);
 			break;
 		}
 
 		case ItemKind::Progress:
 		{
-			fillRound (item.rect, brushPanel);
-			const float ratio = static_cast<float> (paramNormalized (kParamProgress));
-			const float fillRight =
-			    item.rect.left + (item.rect.right - item.rect.left) * std::min (1.f, std::max (0.f, ratio));
-			if (fillRight > item.rect.left + 1.f)
-			{
-				const D2D1_RECT_F fill =
-				    makeRect (item.rect.left, item.rect.top, fillRight, item.rect.bottom);
-				fillRound (fill, brushAccent);
-			}
+			const float ratio =
+			    std::min (1.f, std::max (0.f, static_cast<float> (paramNormalized (kParamProgress))));
+			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
+			drawText (utf8ToWide (uiText ().paramProgress),
+			          makeRect (item.rect.left, item.rect.top, item.rect.left + 34,
+			                    item.rect.bottom),
+			          fontTiny, kColorFaint);
+
+			const D2D1_RECT_F bar =
+			    makeRect (item.rect.left + 38, cy - 3, item.rect.right - 60, cy + 3);
+			fillRound (bar, 3.f, kColorSurface2);
+			strokeRound (bar, 3.f, kColorFieldBorder, 0.8f, 0.8f);
+			const float fillRight = bar.left + (bar.right - bar.left) * ratio;
+			if (fillRight > bar.left + 1.f)
+				fillRound (makeRect (bar.left, bar.top, fillRight, bar.bottom), 3.f, kColorAccent,
+				           0.9f);
+
+			const int percent = static_cast<int> (std::lround (ratio * 100.f));
+			drawText (std::to_wstring (percent) + L"%",
+			          makeRect (item.rect.right - 52, item.rect.top, item.rect.right,
+			                    item.rect.bottom),
+			          fontPercent, kColorDim);
 			break;
 		}
 
 		case ItemKind::Status:
-			drawText (statusText (), item.rect, fontSmall, brushDim);
+		{
+			const float cy = (item.rect.top + item.rect.bottom) / 2.f;
+			fillEllipse (item.rect.left - 11.f, cy, 3.f, 3.f, 0x6E747D, 1.f);
+			drawText (statusText (), item.rect, fontStatus, kColorDim);
 			break;
+		}
 	}
 }
 
@@ -807,6 +1140,7 @@ void StemDeckView::draw ()
 
 	renderTarget->BeginDraw ();
 	renderTarget->Clear (D2D1::ColorF (kColorBg));
+	drawChrome ();
 	for (const Item& item : items)
 		drawItem (item);
 
@@ -842,7 +1176,8 @@ void StemDeckView::onClick (float dipX, float dipY)
 		switch (item.kind)
 		{
 			case ItemKind::ParamBox:
-			case ItemKind::Toggle:
+			case ItemKind::OverwriteSwitch:
+			case ItemKind::TrackCard:
 				cycleParam (item.paramId);
 				return;
 			case ItemKind::Button:

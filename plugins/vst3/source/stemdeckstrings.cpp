@@ -63,6 +63,11 @@ const UiText kZhCN = {
     /* statusSeparator */ "｜状态：",
     /* filterAudio */ "音频文件",
     /* filterAll */ "所有文件",
+
+    /* sectionEngine */ "引擎",
+    /* sectionTracks */ "轨道",
+    /* sectionIo */ "输入与输出",
+    /* stateUnavailable */ "不可用",
 };
 
 } // namespace

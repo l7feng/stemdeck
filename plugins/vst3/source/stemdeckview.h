@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Steinberg {
@@ -45,8 +46,9 @@ class StemDeckView : public Steinberg::CPluginView, public Steinberg::IPlugViewC
 {
 public:
 	// 设计尺寸（DIP）。实际像素尺寸＝设计尺寸 × 缩放。
-	static constexpr Steinberg::int32 kDesignWidth = 560;
-	static constexpr Steinberg::int32 kDesignHeight = 358;
+	// S2 视觉改版：按设计稿 C「石墨紧凑」定为 820×608。
+	static constexpr Steinberg::int32 kDesignWidth = 820;
+	static constexpr Steinberg::int32 kDesignHeight = 608;
 
 	StemDeckView (Steinberg::Vst::IEditController* controller, IStemDeckHost* host,
 	              const Steinberg::ViewRect& rect);
@@ -76,16 +78,16 @@ public:
 private:
 	enum class ItemKind
 	{
-		Title,
-		Label,
-		ParamBox, // 列表参数：点击切到下一档
-		Toggle,   // 两态参数：点击翻转
-		PathBox,  // 输出目录显示（只读）
-		InputBox, // 输入音频显示（只读）
-		Button,   // 浏览…
+		Label,           // 静态标签（路径行左侧）
+		ParamBox,        // 列表参数：字段 + 上方小标题，点击切到下一档
+		OverwriteSwitch, // 两态参数：标题 + 自绘开关，点击翻转
+		TrackCard,       // 轨道开关卡（彩色图标 + 状态字 + 推子观感）
+		PathBox,         // 输出目录显示（只读）
+		InputBox,        // 输入音频显示（只读）
+		Button,          // 浏览…
 		RunButton,
 		CancelButton,
-		Progress,
+		Progress, // 进度条 + 左侧标签 + 右侧百分比
 		Status
 	};
 
@@ -115,13 +117,22 @@ private:
 	void resizeRenderTarget ();
 	void layout ();
 
-	//--- 绘制 ---
+	//--- 绘制（设计稿 C「石墨紧凑」：石墨灰底 + 中性蓝强调，彩色只留在轨道图标）---
+	ID2D1SolidColorBrush* brush (uint32_t rgb, float alpha = 1.f);
 	void draw ();
+	void drawChrome (); // 头部 + 三张分组卡的静态部分
 	void drawItem (const Item& item);
 	void drawText (const std::wstring& text, const D2D1_RECT_F& rect, IDWriteTextFormat* format,
-	               ID2D1Brush* brush);
-	void fillRound (const D2D1_RECT_F& rect, ID2D1Brush* brush);
-	void strokeRound (const D2D1_RECT_F& rect, ID2D1Brush* brush);
+	               uint32_t rgb, float alpha = 1.f);
+	void fillRound (const D2D1_RECT_F& rect, float radius, uint32_t rgb, float alpha = 1.f);
+	void strokeRound (const D2D1_RECT_F& rect, float radius, uint32_t rgb, float alpha = 1.f,
+	                  float width = 1.f);
+	void line (float x0, float y0, float x1, float y1, uint32_t rgb, float alpha = 1.f,
+	           float width = 1.f);
+	void ellipse (float cx, float cy, float rx, float ry, uint32_t rgb, float alpha, float width);
+	void fillEllipse (float cx, float cy, float rx, float ry, uint32_t rgb, float alpha = 1.f);
+	void drawChevron (float cx, float cy, uint32_t rgb, float alpha);
+	void drawIcon (size_t trackIndex, float cx, float cy, uint32_t rgb, float alpha);
 
 	//--- 参数与交互 ---
 	double paramNormalized (uint32_t paramId) const;
@@ -144,16 +155,17 @@ private:
 	ID2D1Factory* d2dFactory {nullptr};
 	ID2D1HwndRenderTarget* renderTarget {nullptr};
 	IDWriteFactory* dwriteFactory {nullptr};
-	IDWriteTextFormat* fontTitle {nullptr};
-	IDWriteTextFormat* fontBody {nullptr};
-	IDWriteTextFormat* fontSmall {nullptr};
-	IDWriteTextFormat* fontButton {nullptr};
-	ID2D1SolidColorBrush* brushBg {nullptr};
-	ID2D1SolidColorBrush* brushPanel {nullptr};
-	ID2D1SolidColorBrush* brushBorder {nullptr};
-	ID2D1SolidColorBrush* brushText {nullptr};
-	ID2D1SolidColorBrush* brushDim {nullptr};
-	ID2D1SolidColorBrush* brushAccent {nullptr};
+	IDWriteTextFormat* fontTitle {nullptr};   // 17 semibold
+	IDWriteTextFormat* fontSection {nullptr}; // 10.5 semibold
+	IDWriteTextFormat* fontBody {nullptr};    // 13 semibold（轨道名）
+	IDWriteTextFormat* fontValue {nullptr};   // 13.5
+	IDWriteTextFormat* fontTiny {nullptr};    // 10.5
+	IDWriteTextFormat* fontStatus {nullptr};  // 11
+	IDWriteTextFormat* fontButton {nullptr};  // 13 semibold，居中
+	IDWriteTextFormat* fontPercent {nullptr}; // 11，右对齐
+	IDWriteTextFormat* fontChip {nullptr};    // 10.5，居中
+	// 画笔按（颜色,透明度）缓存；设备丢失时随设备资源一起释放。
+	std::vector<std::pair<uint64_t, ID2D1SolidColorBrush*>> brushCache;
 
 	std::vector<Item> items;
 	float layoutWidth {-1.f};

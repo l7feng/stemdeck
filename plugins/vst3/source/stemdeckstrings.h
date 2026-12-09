@@ -60,6 +60,12 @@ struct UiText
 	const char* statusSeparator; // 状态行里拼接「状态说明」用
 	const char* filterAudio;     // 文件对话框筛选名
 	const char* filterAll;
+
+	//--- S2 视觉改版（设计稿 C）新增的分组标题与轨道状态字 ---
+	const char* sectionEngine;    // 引擎
+	const char* sectionTracks;    // 轨道
+	const char* sectionIo;        // 输入与输出
+	const char* stateUnavailable; // 不可用
 };
 
 // 当前语言包（zh-CN）。
