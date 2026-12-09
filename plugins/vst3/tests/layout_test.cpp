@@ -1,10 +1,11 @@
 //-----------------------------------------------------------------------------
 // 无窗口布局检查：把 StemDeckView 画到 WIC 位图（Direct2D WIC 目标），再编码 PNG。
 //
-// 只验证离屏绘制路径与设计稿 C 的布局（820×608 DIP，2x 像素），
+// 只验证离屏绘制路径与设计稿 C 的布局（820×608 DIP），
 // 不创建窗口、不启动宿主、不碰鼠标键盘。用法：
-//   stemdeck_layout_test [输出 PNG 路径]
-// 默认写到当前目录的 stemdeck_layout_preview.png。
+//   stemdeck_layout_test [输出 PNG 路径] [目标 DPI]
+// DPI 缺省 192（历史 2x 超采样预览）；三档常规缩放对应 96 / 120 / 144
+// （100% / 125% / 150%）。位图物理像素＝设计 DIP × DPI/96，渲染目标 DPI 同值。
 //-----------------------------------------------------------------------------
 #include "stemdeckhost.h"
 #include "stemdeckparamids.h"
@@ -19,7 +20,9 @@
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
@@ -208,8 +211,13 @@ int main (int argc, char** argv)
 	if (!wic)
 		return 1;
 
-	const UINT pixelWidth = static_cast<UINT> (StemDeck::StemDeckView::kDesignWidth) * 2;
-	const UINT pixelHeight = static_cast<UINT> (StemDeck::StemDeckView::kDesignHeight) * 2;
+	// 目标 DPI：缺省 192（2x 超采样，历史行为）；三档常规缩放为 96 / 120 / 144。
+	const float targetDpi = argc > 2 ? static_cast<float> (atof (argv[2])) : 192.f;
+	const float dpiScale = targetDpi / 96.f;
+	const UINT pixelWidth =
+	    static_cast<UINT> (std::lround (StemDeck::StemDeckView::kDesignWidth * dpiScale));
+	const UINT pixelHeight =
+	    static_cast<UINT> (std::lround (StemDeck::StemDeckView::kDesignHeight * dpiScale));
 	ComPtr<IWICBitmap> bitmap;
 	checkHr (wic->CreateBitmap (pixelWidth, pixelHeight, GUID_WICPixelFormat32bppPBGRA,
 	                            WICBitmapCacheOnLoad, &bitmap),
@@ -225,8 +233,8 @@ int main (int argc, char** argv)
 
 	const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties (
 	    D2D1_RENDER_TARGET_TYPE_DEFAULT,
-	    D2D1::PixelFormat (DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 192.f,
-	    192.f);
+	    D2D1::PixelFormat (DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+	    targetDpi, targetDpi);
 	ComPtr<ID2D1RenderTarget> target;
 	checkHr (d2d->CreateWicBitmapRenderTarget (bitmap.Get (), properties, &target),
 	         "CreateWicBitmapRenderTarget");
@@ -252,8 +260,8 @@ int main (int argc, char** argv)
 		_fseeki64 (file, 0, SEEK_END);
 		const long long size = _ftelli64 (file);
 		fclose (file);
-		std::printf ("preview: %ls (%lld bytes, %ux%u px)\n", output.c_str (), size,
-		             pixelWidth, pixelHeight);
+		std::printf ("preview: %ls (%lld bytes, %ux%u px, dpi=%.0f)\n", output.c_str (), size,
+		             pixelWidth, pixelHeight, targetDpi);
 		check (size > 20000, "PNG has plausible content");
 	}
 
