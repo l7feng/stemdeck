@@ -1366,6 +1366,89 @@ class TestOutputCommit(ServeTestCase):
                              "正式文件必须是新版本")
 
 
+class TestDirectoryCollision(ServeTestCase):
+    """P4：产物名与已有目录撞名时，一律不挪、不覆盖，显式失败。"""
+
+    def _prepare_collision(self, target, overwrite):
+        out_dir = os.path.join(self.tmp, "commit_out_dir")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-commit")
+        os.makedirs(tmp_dir, exist_ok=True)
+        speech_final = os.path.join(out_dir, "ok_speech.wav")
+        if target == "dir":
+            os.makedirs(speech_final, exist_ok=True)
+            with open(os.path.join(speech_final, "保留标记.txt"), "wb") as fh:
+                fh.write("用户目录里的东西".encode("utf-8"))
+        else:
+            with open(speech_final, "wb") as fh:
+                fh.write("旧文件".encode("utf-8"))
+        srcs = []
+        for key in ("speech", "music"):
+            path = os.path.join(tmp_dir, "ok_%s.wav" % key)
+            with open(path, "wb") as fh:
+                fh.write(("新-%s" % key).encode("utf-8"))
+            srcs.append(path)
+        svc = self.service()
+        job = self.make_job(svc, job_id="job-commit", out_dir=out_dir,
+                            overwrite=overwrite)
+        job.tmp_dir = tmp_dir
+        ev = {"outputs": [{"key": "speech", "name": "ok_speech.wav",
+                           "tmp": srcs[0]},
+                          {"key": "music", "name": "ok_music.wav",
+                           "tmp": srcs[1]}],
+              "timing": {}}
+        return svc, job, ev, out_dir, speech_final
+
+    def test_commit_rejects_directory_target_overwrite_false(self):
+        svc, job, ev, out_dir, final_dir = self._prepare_collision("dir", False)
+        with self.assertRaises(RuntimeError) as ctx:
+            svc._commit_outputs(job, ev)
+        self.assertIn("目录", str(ctx.exception))
+        # 目录原样保留，没有被改名挪走，里面的标记文件还在
+        self.assertTrue(os.path.isdir(final_dir))
+        self.assertTrue(os.path.exists(os.path.join(final_dir, "保留标记.txt")))
+        leftovers = os.listdir(out_dir)
+        self.assertFalse([n for n in leftovers if n.endswith(
+            ".stemdeck_rollback_job-commit")], "目录不能被挪成备份残骸")
+        self.assertFalse([n for n in leftovers if n.startswith(
+            ".stemdeck_commit_")], "回滚后不能留提交暂存名")
+        self.assertNotEqual(job.state, proto.ST_DONE)
+
+    def test_commit_rejects_directory_target_overwrite_true(self):
+        svc, job, ev, out_dir, final_dir = self._prepare_collision("dir", True)
+        with self.assertRaises(RuntimeError) as ctx:
+            svc._commit_outputs(job, ev)
+        self.assertIn("目录", str(ctx.exception))
+        # overwrite=true 也不例外：目录不挪、不覆盖
+        self.assertTrue(os.path.isdir(final_dir))
+        self.assertTrue(os.path.exists(os.path.join(final_dir, "保留标记.txt")))
+        leftovers = os.listdir(out_dir)
+        self.assertFalse([n for n in leftovers if n.endswith(
+            ".stemdeck_rollback_job-commit")], "目录不能被挪成备份残骸")
+        self.assertNotEqual(job.state, proto.ST_DONE)
+
+    def test_commit_file_overwrite_true_removes_backup(self):
+        svc, job, ev, out_dir, final = self._prepare_collision("file", True)
+        svc._commit_outputs(job, ev)
+        self.assertEqual(job.state, proto.ST_DONE)
+        left = sorted(os.listdir(out_dir))
+        self.assertEqual(left, ["ok_music.wav", "ok_speech.wav"])
+        self.assertFalse([n for n in left if ".stemdeck_rollback_" in n],
+                         "成功覆盖后备份必须删净")
+        with open(final, "rb") as fh:
+            self.assertEqual(fh.read(), "新-speech".encode("utf-8"),
+                             "正式文件必须是新版本")
+
+    def test_commit_file_overwrite_false_adds_suffix(self):
+        svc, job, ev, out_dir, final = self._prepare_collision("file", False)
+        svc._commit_outputs(job, ev)
+        self.assertEqual(job.state, proto.ST_DONE)
+        names = sorted(o["name"] for o in job.outputs)
+        self.assertEqual(names, ["ok_music.wav", "ok_speech_1.wav"])
+        with open(final, "rb") as fh:
+            self.assertEqual(fh.read(), "旧文件".encode("utf-8"),
+                             "不覆盖时旧文件必须原样保留")
+
+
 class TestSweepCommitLeftovers(ServeTestCase):
     """复审 N2：提交阶段被强杀，sweep_inflight 要能把提交暂存名与备份一起收掉。"""
 

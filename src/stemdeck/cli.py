@@ -44,9 +44,12 @@ def cmd_list(args):
         print("%-22s %-6s %-8s %-26s %-8s %s" % (
             r["id"], r["page"], r["engine"], " ".join(r["tracks"]),
             r["sample_rate"], status))
+    # 闸门与 worker._op_info 同口径：is_available() 为真但 device_count() 为 0
+    # 时，get_device_name(0) 会直接抛异常。
+    cuda = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
     print("\nfftfix:", "已安装" if _fftfix_status() else "未安装",
-          "| cuda:", torch.cuda.is_available(),
-          "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "无 GPU")
+          "| cuda:", cuda,
+          "|", torch.cuda.get_device_name(0) if cuda else "无 GPU")
     _list_generators()
     return 0
 

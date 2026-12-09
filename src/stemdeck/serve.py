@@ -1034,9 +1034,19 @@ class Service(object):
                 name = item.get("name") or proto.final_name(
                     out_dir, base, item["key"], job.params["overwrite"])
                 final = os.path.join(out_dir, name)
+                # P4：目标已存在且是目录时，一律不挪、不覆盖（overwrite=true 也
+                # 不例外）。目录不是产物文件，改名挪走等于把用户已有东西藏进
+                # 输出目录；清理时又按「文件」判断，会被静默跳过留下残骸。
+                if os.path.isdir(final):
+                    raise RuntimeError(
+                        "输出路径已被目录占用，不能覆盖或挪走已有目录：%s" % final)
                 if os.path.exists(final) and not job.params["overwrite"]:
                     name = proto.final_name(out_dir, base, item["key"], False)
                     final = os.path.join(out_dir, name)
+                    if os.path.isdir(final):
+                        raise RuntimeError(
+                            "输出路径已被目录占用，不能覆盖或挪走已有目录：%s"
+                            % final)
                 if any(row[1] == final for row in staged):
                     raise RuntimeError("两个轨道算出了同一个输出名：%s" % name)
                 stage = os.path.join(out_dir, ".stemdeck_commit_%s_%d"
@@ -1057,6 +1067,10 @@ class Service(object):
             backup = ""
             try:
                 if os.path.exists(final):
+                    if os.path.isdir(final):
+                        raise RuntimeError(
+                            "输出路径已被目录占用，不能覆盖或挪走已有目录：%s"
+                            % final)
                     if not job.params["overwrite"]:
                         raise RuntimeError("输出文件已存在且未允许覆盖：%s" % final)
                     # 允许覆盖：先把旧文件挪开，转正失败时还能还原
@@ -1085,6 +1099,12 @@ class Service(object):
             try:
                 if os.path.isfile(backup):
                     os.remove(backup)
+                elif os.path.exists(backup):
+                    # 备份不是普通文件（异常残留）：不能静默跳过，记 warn 留痕
+                    self.log.warn("commit_backup_cleanup_unexpected_kind",
+                                  job_id=job.id, backup=backup,
+                                  kind=("dir" if os.path.isdir(backup)
+                                        else "other"))
             except OSError as exc:
                 self.log.warn("commit_backup_cleanup_failed", job_id=job.id,
                               backup=backup, error=str(exc))

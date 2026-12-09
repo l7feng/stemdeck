@@ -352,7 +352,10 @@ class MainWindow(QtWidgets.QMainWindow):
     # 状态与页面
     # ------------------------------------------------------------------
     def _refresh_badges(self):
-        if torch.cuda.is_available():
+        # 闸门与 worker._op_info 同口径：is_available() 为真但 device_count() 为 0
+        # 时，get_device_name(0) 会直接抛异常。
+        cuda = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
+        if cuda:
             self.badge_device.setText("GPU · %s" % torch.cuda.get_device_name(0))
         else:
             self.badge_device.setText("仅 CPU")
