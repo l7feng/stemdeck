@@ -267,11 +267,17 @@ def _op_run_inner(msg, torch, audio, Cancelled):
     emit({"event": "stage", "job_id": jid, "stage": "separating"})
     t_sep = time.time()
     stems = engine.separate(wav, progress=progress, cancel=lambda: _CANCEL.is_set())
+    if _CANCEL.is_set():
+        raise Cancelled()
     stems = engine.filter_tracks(stems, job.get("tracks"))
     if not stems:
         raise RuntimeError("所选轨道与该引擎输出不匹配：%s" % job.get("tracks"))
     sep_seconds = time.time() - t_sep
 
+    # 审查 F18：写盘阶段也要看取消位。推理刚结束就被取消时，别再白写一遍磁盘，
+    # 更不能写完还当成功交给服务端转正。
+    if _CANCEL.is_set():
+        raise Cancelled()
     emit({"event": "stage", "job_id": jid, "stage": "writing"})
     t_write = time.time()
     tmp_dir = job["tmp_dir"]
@@ -279,6 +285,8 @@ def _op_run_inner(msg, torch, audio, Cancelled):
     base = os.path.splitext(os.path.basename(job["input"]))[0]
     outputs = []
     for key, tensor in stems.items():
+        if _CANCEL.is_set():          # 每一轨写之前都看一眼
+            raise Cancelled()
         name = proto.final_name(job["out_dir"], base, key, job.get("overwrite", False))
         tmp_path = os.path.join(tmp_dir, name)
         audio.save_wav(tmp_path, tensor, engine.sample_rate, overwrite=True)
@@ -291,6 +299,8 @@ def _op_run_inner(msg, torch, audio, Cancelled):
             "sha256": _sha256(tmp_path),
         })
     write_seconds = time.time() - t_write
+    if _CANCEL.is_set():              # 写完再查一次：取消落在最后一轨时也不报 result
+        raise Cancelled()
 
     timing = {
         "separate": sep_seconds,

@@ -145,11 +145,15 @@ def _separate_via_serve(args):
         if state and state != "queued":
             print("  状态：%s" % state)
 
+    def on_warning(job_id, data):
+        # 审查 F42：warning 必须显式打印，不能悄悄跑 CPU 还不告诉用户
+        print("  警告：%s" % (data.get("message") or ""))
+
     try:
         job = client_mod.run_job(on_progress=on_progress,
-                                 on_state=on_state, **params)
+                                 on_state=on_state, on_warning=on_warning, **params)
     except client_mod.ServeError as exc:
-        print("经服务分离失败：%s" % exc.message)
+        print("经服务分离失败［%s］：%s" % (exc.code, exc.message))
         if exc.hint:
             print(exc.hint)
         return 3
@@ -160,6 +164,10 @@ def _separate_via_serve(args):
         if err.get("hint"):
             print(err["hint"])
         return 4
+
+    # 任务自带的 warnings 也要打（事件可能没赶上回调）
+    for text in job.get("warnings") or []:
+        print("警告：%s" % text)
 
     for out in job.get("outputs", []):
         print("  写出 %s（%.2f s，峰值 %.3f）" % (
@@ -180,6 +188,8 @@ def cmd_serve(args):
     cfg = serve.ServeConfig(
         host=args.host, port=args.port, device=args.device,
         idle_timeout=args.idle_timeout, cancel_grace=args.cancel_grace,
+        max_sessions=getattr(args, "max_sessions", 16),
+        handshake_timeout=getattr(args, "handshake_timeout", 10.0),
         log_file=args.log_file, log_level=args.log_level)
     server = serve.Server(cfg)
     try:
@@ -316,6 +326,10 @@ def build_parser():
                     help="空载多少秒后卸载模型；0＝不卸载")
     pv.add_argument("--cancel-grace", type=float, default=5.0,
                     help="软取消超期多少秒后硬杀推理子进程")
+    pv.add_argument("--max-sessions", type=int, default=16,
+                    help="并发连接上限；超过的连接直接回 too_many_sessions 并关闭")
+    pv.add_argument("--handshake-timeout", type=float, default=10.0,
+                    help="握手限时：连上之后多少秒内必须发 hello")
     pv.add_argument("--log-file", default="", help="默认 <运行期目录>/serve.log")
     pv.add_argument("--log-level", default="info",
                     choices=["debug", "info", "warn", "error"])

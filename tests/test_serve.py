@@ -6,6 +6,7 @@
 推理子进程用一个桩（stub_worker）顶替：它按同一套 JSON 行协议说话，
 可以按输入文件名切换「正常 / 慢 / 挂住 / 崩溃 / 报错」五种行为。
 """
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 if SRC not in sys.path:
@@ -139,8 +141,10 @@ def main():
                 emit({"event": "error", "req": msg.get("id"),
                       "message": "stub: 权重不存在"})
                 continue
+            # STUB_DEVICE 用来模拟「请求 cuda、实际跑 cpu」（审查 F42）
+            device = os.environ.get("STUB_DEVICE") or msg.get("device")
             emit({"event": "loaded", "req": msg.get("id"),
-                  "model_id": msg["model_id"], "device": msg.get("device"),
+                  "model_id": msg["model_id"], "device": device,
                   "sample_rate": 48000, "seconds": 0.01, "cached": False})
         elif op == "run":
             try:
@@ -259,6 +263,25 @@ class ServeTestCase(unittest.TestCase):
                 return worker["pid"]
             time.sleep(0.1)
         self.fail("任务没有进入运行态")
+
+    def service(self, **overrides):
+        """不起线程、不监听端口的 Service：直接单测内部方法（取消竞态、提交事务、卸载复查）。"""
+        kwargs = dict(port=0, device="cpu", idle_timeout=0.0, cancel_grace=30.0,
+                      log_file=os.path.join(self.tmp, "svc.log"),
+                      worker_argv=[sys.executable, self.stub])
+        kwargs.update(overrides)
+        return serve.Service(serve.ServeConfig(**kwargs),
+                             serve.JsonLogger(stream=io.StringIO(),
+                                              path=kwargs["log_file"]))
+
+    def make_job(self, svc, job_id="job-unit", **params):
+        base = {"input": self.inputs["ok.wav"], "out_dir": self.out_dir,
+                "model_id": "bandit_multi", "device": "cpu", "tracks": None,
+                "overwrite": False, "client": "test", "project_id": "", "label": ""}
+        base.update(params)
+        job = serve.Job(job_id, base, "sess-unit")
+        svc.jobs[job.id] = job
+        return job
 
 
 class TestProtocol(unittest.TestCase):
@@ -805,6 +828,672 @@ class TestWorkerReader(unittest.TestCase):
                 proc.stdout.close()
             except Exception:
                 pass
+
+
+class _GateSocket(object):
+    """假 socket：sendall 卡到 gate 放行（模拟「客户端一直不读」）。"""
+
+    def __init__(self):
+        self.sent = []
+        self.gate = threading.Event()
+        self.closed = False
+
+    def sendall(self, data):
+        self.gate.wait(15)
+        self.sent.append(data)
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeWorker(object):
+    """假推理子进程句柄：只记 close() 有没有被调用。"""
+
+    def __init__(self, pid=4242):
+        self.pid = pid
+        self.alive = True
+        self.loaded = None
+        self.model_key = None
+        self.closed = False
+
+    def close(self, grace=5.0):
+        self.closed = True
+        self.alive = False
+
+
+class _SilentServer(object):
+    """假服务端：只对 reply_ops 里的操作回包，其余一律不回（测客户端超时/心跳）。"""
+
+    def __init__(self, reply_ops=()):
+        self.reply_ops = set(reply_ops)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []
+        self._stop = False
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                conn, _addr = self.sock.accept()
+            except OSError:
+                return
+            self.conns.append(conn)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            rfile = conn.makefile("rb")
+            while True:
+                line = rfile.readline()
+                if not line:
+                    return
+                try:
+                    msg = proto.decode(line)
+                except proto.ProtocolError:
+                    continue
+                if msg.get("op") in self.reply_ops:
+                    conn.sendall(proto.encode(proto.make_response(
+                        msg.get("id"),
+                        {"session": "sess-fake", "protocol": proto.PROTOCOL_VERSION,
+                         "pid": os.getpid(), "device": "cpu", "idle_timeout": 0.0,
+                         "env": {}})))
+        except OSError:
+            return
+
+    def close(self):
+        self._stop = True
+        for conn in self.conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class TestSessionChannels(unittest.TestCase):
+    """审查 F8：应答与事件分通道，事件队列灌满也不能丢应答。"""
+
+    def _session(self, start=True):
+        sock = _GateSocket()
+        sess = serve.Session("sess-unit", sock, ("127.0.0.1", 0),
+                             serve.JsonLogger(stream=io.StringIO()))
+        if start:
+            sess.start()
+        self.addCleanup(sess.close)
+        return sess, sock
+
+    def test_response_survives_full_event_queue(self):
+        sess, sock = self._session()
+        for i in range(serve.Session.EVENT_QUEUE_SIZE + 10):
+            sess.send_event({"event": "progress", "n": i})
+        self.assertGreater(sess.dropped, 0, "事件队列应该被灌满并开始丢事件")
+        self.assertTrue(sess.send_response({"id": "r1", "ok": True, "result": {}}))
+        self.assertEqual(sess.respq.qsize(), 1, "应答必须进无界队列")
+        sock.gate.set()
+        deadline = time.time() + 10
+        while time.time() < deadline and not sock.sent:
+            time.sleep(0.05)
+        ids = []
+        for blob in sock.sent:
+            ids.append(json.loads(blob.decode("utf-8")).get("id"))
+        self.assertIn("r1", ids, "应答被丢了：%r" % ids)
+
+    def test_send_routes_events_and_responses(self):
+        sess, _sock = self._session(start=False)   # 不起写线程，队列内容是确定的
+        sess.send(proto.make_event(proto.EV_PROGRESS, "job-1", {"done": 1}))
+        sess.send(proto.make_response("r2", {"pong": True}))
+        sess.send(proto.make_error("r3", proto.ERR_INTERNAL, "炸了"))
+        self.assertEqual(sess.evq.qsize(), 1, "事件必须走事件通道")
+        self.assertEqual(sess.respq.qsize(), 2, "应答与错误必须走应答通道")
+
+
+class TestClientTimeouts(unittest.TestCase):
+    """审查 F8 / 测试报告低问题 9：超时即关连接回错误，心跳判定留余量。"""
+
+    def test_request_timeout_closes_connection(self):
+        srv = _SilentServer(reply_ops={proto.OP_HELLO})
+        self.addCleanup(srv.close)
+        cli = client_mod.Client(host="127.0.0.1", port=srv.port, token="t",
+                                client="test", timeout=0.4, grace=0.2,
+                                heartbeat=60.0)
+        cli.connect()
+        with self.assertRaises(client_mod.ServeTimeout):
+            cli.ping()
+        self.assertIsNone(cli.sock, "超时之后必须关掉连接，不能留一条半死连接")
+
+    def test_wait_gives_up_instead_of_hanging_forever(self):
+        srv = _SilentServer(reply_ops={proto.OP_HELLO})
+        self.addCleanup(srv.close)
+        cli = client_mod.Client(host="127.0.0.1", port=srv.port, token="t",
+                                client="test", timeout=1.0, grace=0.2,
+                                heartbeat=60.0, max_wait=0.4)
+        cli.connect()
+        t0 = time.time()
+        with self.assertRaises(client_mod.ServeTimeout):
+            cli.wait("job-x")          # 服务端永远不回 wait 的应答
+        self.assertLess(time.time() - t0, 10, "慢服务端下 wait 不能一直挂着")
+        self.assertIsNone(cli.sock)
+
+    def test_heartbeat_loss_closes_connection(self):
+        srv = _SilentServer(reply_ops={proto.OP_HELLO})
+        self.addCleanup(srv.close)
+        cli = client_mod.Client(host="127.0.0.1", port=srv.port, token="t",
+                                client="test", timeout=60.0, grace=0.2,
+                                heartbeat=0.2)
+        cli.connect()
+        t0 = time.time()
+        with self.assertRaises(client_mod.ConnectionLost):
+            cli.status()
+        self.assertLess(time.time() - t0, 10)
+        self.assertIsNone(cli.sock)
+
+    def test_alive_but_silent_server_is_timeout_not_connection_lost(self):
+        """服务端回 ping 但不回请求：按请求超时判定，不误判成连接丢失。"""
+        srv = _SilentServer(reply_ops={proto.OP_HELLO, proto.OP_PING})
+        self.addCleanup(srv.close)
+        cli = client_mod.Client(host="127.0.0.1", port=srv.port, token="t",
+                                client="test", timeout=0.6, grace=0.3,
+                                heartbeat=0.2)
+        cli.connect()
+        with self.assertRaises(client_mod.ServeTimeout):
+            cli.status()
+        self.assertIsNone(cli.sock)
+
+
+class TestSlowClient(ServeTestCase):
+    """审查 F8：慢客户端（半天不读）最后仍然拿得到 wait 的终态应答。"""
+
+    def test_deferred_wait_reply_reaches_slow_client(self):
+        old = serve.Session.EVENT_QUEUE_SIZE
+        serve.Session.EVENT_QUEUE_SIZE = 2       # 事件队列故意做小，容易灌满
+        self.addCleanup(setattr, serve.Session, "EVENT_QUEUE_SIZE", old)
+        info = self.start_server()
+        sock = socket.create_connection((info["host"], int(info["port"])), timeout=10)
+        self.addCleanup(sock.close)
+        rfile = sock.makefile("rb")
+        self.addCleanup(rfile.close)
+
+        def send(op, params, req_id, session=None, token=None):
+            sock.sendall(proto.encode(proto.make_request(
+                op, params, req_id=req_id, session=session, token=token)))
+
+        def read_reply(req_id, limit=30):
+            deadline = time.time() + limit
+            while time.time() < deadline:
+                line = rfile.readline()
+                if not line:
+                    self.fail("连接被服务端关闭")
+                msg = proto.decode(line)
+                if msg.get("event"):
+                    continue
+                if msg.get("id") == req_id:
+                    return msg
+            self.fail("等不到 %s 的应答" % req_id)
+
+        send(proto.OP_HELLO, {"client": "slow"}, "h1", None, info["token"])
+        session = read_reply("h1")["result"]["session"]
+        send(proto.OP_SUBMIT, {"input": self.inputs["slow.wav"],
+                               "out_dir": self.out_dir,
+                               "model_id": "bandit_multi", "device": "cpu"},
+             "s1", session)
+        job_id = read_reply("s1")["result"]["job_id"]
+        send(proto.OP_WAIT, {"job_id": job_id, "timeout": 30}, "w1", session)
+
+        time.sleep(4.0)      # 客户端完全不读：服务端的事件与应答全堆着
+        waited = read_reply("w1", limit=30)
+        self.assertTrue(waited["ok"], waited)
+        self.assertEqual(waited["result"]["job"]["state"], proto.ST_DONE)
+        self.assertEqual(self.out_files(), ["slow_music.wav", "slow_speech.wav"])
+
+
+class TestCancelRace(ServeTestCase):
+    """审查 F15：取消与执行线程撞车时，状态只收一次尾。"""
+
+    def test_finish_is_idempotent(self):
+        svc = self.service()
+        job = self.make_job(svc)
+        self.assertTrue(svc._finish(job, proto.ST_CANCELLED, note="排队中取消，未执行"))
+        self.assertFalse(svc._finish(job, proto.ST_DONE, timing={"total": 1.0}),
+                         "已经收过尾的任务不能再收一次")
+        self.assertEqual(job.state, proto.ST_CANCELLED)
+        self.assertEqual(job.note, "排队中取消，未执行")
+        self.assertNotIn("total", job.timing)
+
+    def test_cancel_of_queued_job_removes_it_atomically(self):
+        svc = self.service()
+        job = self.make_job(svc)
+        svc.pending.append(job)
+        res = svc._cancel(job.id)
+        self.assertTrue(res.get("cancelled"))
+        self.assertEqual(job.state, proto.ST_CANCELLED)
+        self.assertEqual(list(svc.pending), [])
+
+    def test_cancel_after_dequeue_uses_running_path(self):
+        """执行线程已经 pop 走、状态还没改：取消不能当排队中取消直接收尾。"""
+        svc = self.service()
+        job = self.make_job(svc)
+        svc.pending.append(job)
+        svc.pending.popleft()                 # 执行线程取走了，state 还是 queued
+        res = svc._cancel(job.id)
+        self.assertNotIn("cancelled", res)
+        self.assertTrue(res.get("cancel_requested"))
+        self.assertFalse(job.done_event.is_set(), "不能在这里就把任务收成 cancelled")
+
+    def test_execute_aborts_when_cancel_requested_before_start(self):
+        svc = self.service()
+        job = self.make_job(svc)
+        svc.pending.append(job)
+        svc.pending.popleft()
+        svc._cancel(job.id)
+        svc._execute(job)                     # 执行线程接手：必须直接收成 cancelled
+        self.assertEqual(job.state, proto.ST_CANCELLED)
+        self.assertTrue(job.done_event.is_set())
+        self.assertIsNone(svc.busy_job)
+        # 执行线程事后再想收成 done：幂等门拦下
+        self.assertFalse(svc._finish(job, proto.ST_DONE))
+        self.assertEqual(job.state, proto.ST_CANCELLED)
+
+    def test_cancel_after_job_finished_reports_already_finished(self):
+        svc = self.service()
+        job = self.make_job(svc)
+        svc._finish(job, proto.ST_DONE)
+        res = svc._cancel(job.id)
+        self.assertTrue(res.get("already_finished"))
+        self.assertEqual(job.state, proto.ST_DONE)
+
+
+class TestOutputCommit(ServeTestCase):
+    """审查 F17（提交事务）与 F18（写盘阶段取消）。"""
+
+    def _prepare(self, keys=("speech", "music")):
+        out_dir = os.path.join(self.tmp, "commit_out")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-commit")
+        os.makedirs(tmp_dir, exist_ok=True)
+        srcs = []
+        for key in keys:
+            path = os.path.join(tmp_dir, "ok_%s.wav" % key)
+            with open(path, "wb") as fh:
+                fh.write(("stub-%s" % key).encode("utf-8"))
+            srcs.append(path)
+        svc = self.service()
+        job = self.make_job(svc, job_id="job-commit", out_dir=out_dir)
+        job.tmp_dir = tmp_dir
+        ev = {"outputs": [{"key": key, "name": "ok_%s.wav" % key, "tmp": src}
+                          for key, src in zip(keys, srcs)],
+              "timing": {"total": 1.0}}
+        return svc, job, ev, out_dir
+
+    def test_commit_moves_all_outputs(self):
+        svc, job, ev, out_dir = self._prepare()
+        svc._commit_outputs(job, ev)
+        self.assertEqual(job.state, proto.ST_DONE)
+        self.assertEqual(sorted(os.listdir(out_dir)), ["ok_music.wav", "ok_speech.wav"])
+        self.assertEqual(sorted(o["name"] for o in job.outputs),
+                         ["ok_music.wav", "ok_speech.wav"])
+
+    def test_commit_skipped_when_cancel_requested(self):
+        svc, job, ev, out_dir = self._prepare()
+        job.cancel_requested = True
+        svc._commit_outputs(job, ev)
+        self.assertEqual(job.state, proto.ST_CANCELLED)
+        self.assertEqual(os.listdir(out_dir), [], "取消后一个正式文件都不许出现")
+        self.assertEqual(job.outputs, [])
+
+    def test_commit_rolls_back_when_promotion_fails(self):
+        svc, job, ev, out_dir = self._prepare()
+        real = os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 4:        # 阶段二第 2 个产物转正时炸
+                raise OSError("模拟磁盘错误")
+            return real(src, dst)
+
+        with mock.patch.object(serve.os, "replace", flaky):
+            with self.assertRaises(OSError):
+                svc._commit_outputs(job, ev)
+        left = sorted(os.listdir(out_dir))
+        self.assertFalse([n for n in left if n.endswith(".wav")],
+                         "回滚后不能留半成品：%r" % left)
+        self.assertFalse([n for n in left if n.startswith(".stemdeck_commit_")],
+                         "回滚后不能留临时名：%r" % left)
+        self.assertNotEqual(job.state, proto.ST_DONE)
+
+    def test_commit_restores_overwritten_file_on_failure(self):
+        out_dir = os.path.join(self.tmp, "commit_out2")
+        tmp_dir = os.path.join(out_dir, ".stemdeck_tmp_job-commit")
+        os.makedirs(tmp_dir, exist_ok=True)
+        old = os.path.join(out_dir, "ok_speech.wav")
+        with open(old, "wb") as fh:
+            fh.write("旧文件".encode("utf-8"))
+        srcs = []
+        for key in ("speech", "music"):
+            path = os.path.join(tmp_dir, "ok_%s.wav" % key)
+            with open(path, "wb") as fh:
+                fh.write(("新-%s" % key).encode("utf-8"))
+            srcs.append(path)
+        svc = self.service()
+        job = self.make_job(svc, job_id="job-commit", out_dir=out_dir, overwrite=True)
+        job.tmp_dir = tmp_dir
+        ev = {"outputs": [{"key": "speech", "name": "ok_speech.wav", "tmp": srcs[0]},
+                          {"key": "music", "name": "ok_music.wav", "tmp": srcs[1]}],
+              "timing": {}}
+        real = os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 5:        # 阶段二第 2 个产物转正时炸（第 1 个先备份再转正）
+                raise OSError("模拟磁盘错误")
+            return real(src, dst)
+
+        with mock.patch.object(serve.os, "replace", flaky):
+            with self.assertRaises(OSError):
+                svc._commit_outputs(job, ev)
+        with open(old, "rb") as fh:
+            self.assertEqual(fh.read(), "旧文件".encode("utf-8"),
+                             "覆盖模式下回滚必须还原旧文件")
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "ok_music.wav")))
+
+
+class TestIdleUnloadVsNewJob(ServeTestCase):
+    """审查 F16：等锁期间来了新任务，卸载必须放弃。"""
+
+    def test_unload_skipped_when_job_started_meanwhile(self):
+        svc = self.service()
+        worker = _FakeWorker()
+        svc.worker = worker
+        job = self.make_job(svc)
+        svc.busy_job = job
+        self.assertFalse(svc._unload_worker("idle", expect_worker=worker))
+        self.assertFalse(worker.closed, "有任务在跑时不能关 worker")
+        self.assertIs(svc.worker, worker)
+
+    def test_unload_skipped_when_worker_was_replaced(self):
+        svc = self.service()
+        expect = _FakeWorker(pid=1)
+        svc.worker = _FakeWorker(pid=2)
+        self.assertFalse(svc._unload_worker("idle", expect_worker=expect))
+        self.assertFalse(svc.worker.closed, "worker 已经换过了，不能关新的")
+
+    def test_unload_proceeds_when_idle_and_same_worker(self):
+        svc = self.service()
+        worker = _FakeWorker()
+        svc.worker = worker
+        self.assertTrue(svc._unload_worker("idle", expect_worker=worker))
+        self.assertTrue(worker.closed)
+        self.assertIsNone(svc.worker)
+
+    def test_running_job_is_not_killed_by_unload(self):
+        self.start_server(idle_timeout=0.0)
+        cli = self.client()
+        job_id = self.submit(cli, "slow.wav")["job_id"]
+        worker_pid = self._wait_busy(cli)
+        svc = self.server.service
+        self.assertFalse(svc._unload_worker("idle", expect_worker=svc.worker))
+        job = cli.wait(job_id, timeout=30)
+        self.assertEqual(job["state"], proto.ST_DONE)
+        self.assertTrue(proto.is_pid_alive(worker_pid))
+
+
+class TestDeviceFallback(ServeTestCase):
+    """审查 F42：不做静默 CPU 回退——要么直接拒绝，要么把警告显式送到客户端。"""
+
+    def test_submit_rejects_cuda_when_worker_reports_no_cuda(self):
+        self.start_server(device="cpu")
+        cli = self.client()
+        cli.wait(self.submit(cli, "ok.wav")["job_id"])    # 拉起 worker，env_info 已知
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            self.submit(cli, "ok.wav", device="cuda")
+        self.assertEqual(ctx.exception.code, proto.ERR_DEVICE_UNAVAILABLE)
+
+    def test_device_mismatch_becomes_job_warning_and_client_warning(self):
+        os.environ["STUB_DEVICE"] = "cpu"
+        self.addCleanup(os.environ.pop, "STUB_DEVICE", None)
+        self.start_server(device="cpu")
+        cli = self.client()
+        seen = []
+        cli.on_warning = lambda jid, data: seen.append(data.get("message"))
+        job = cli.wait(self.submit(cli, "ok.wav", device="cuda")["job_id"])
+        self.assertEqual(job["state"], proto.ST_DONE)
+        self.assertTrue(job["warnings"], "任务里必须记下设备偏差")
+        self.assertIn("cpu", job["warnings"][0])
+        self.assertTrue(seen, "客户端必须收到 warning 事件")
+        self.assertTrue(cli.warnings, "客户端必须把 warning 存下来")
+
+    def _run_cli(self, device):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = SRC + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-m", "stemdeck.cli", "separate",
+             self.inputs["ok.wav"], "--model", "bandit_multi",
+             "--out", self.out_dir, "--device", device, "--serve"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=180)
+
+    def test_cli_prints_device_warning(self):
+        os.environ["STUB_DEVICE"] = "cpu"
+        self.addCleanup(os.environ.pop, "STUB_DEVICE", None)
+        self.start_server(device="cpu")
+        out = self._run_cli("cuda")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("警告", out.stdout, out.stdout + out.stderr)
+        self.assertIn("cpu", out.stdout)
+
+    def test_cli_reports_device_rejection(self):
+        self.start_server(device="cpu")
+        cli = self.client()
+        cli.wait(self.submit(cli, "ok.wav")["job_id"])    # 让服务知道本机没有 CUDA
+        out = self._run_cli("cuda")
+        self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+        self.assertIn("cuda", out.stdout + out.stderr)
+        self.assertIn("device_unavailable", out.stdout + out.stderr)
+
+
+class TestConnectionLimits(ServeTestCase):
+    """审查 F2：握手限时 + 并发连接上限。"""
+
+    def test_handshake_timeout_closes_connection(self):
+        info = self.start_server(handshake_timeout=0.5)
+        sock = socket.create_connection((info["host"], int(info["port"])), timeout=10)
+        self.addCleanup(sock.close)
+        rfile = sock.makefile("rb")
+        self.addCleanup(rfile.close)
+        line = rfile.readline()
+        self.assertTrue(line, "服务端应该先回一条错误再断开")
+        reply = proto.decode(line)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error"]["code"], proto.ERR_UNAUTHORIZED)
+        self.assertIn("握手超时", reply["error"]["message"])
+
+    def test_too_many_sessions_rejected(self):
+        info = self.start_server(max_sessions=1)
+        self.client()                       # 占住唯一的会话名额
+        deadline = time.time() + 10
+        while time.time() < deadline and len(self.server.service.sessions) < 1:
+            time.sleep(0.05)
+        sock = socket.create_connection((info["host"], int(info["port"])), timeout=10)
+        self.addCleanup(sock.close)
+        rfile = sock.makefile("rb")
+        self.addCleanup(rfile.close)
+        line = rfile.readline()
+        self.assertTrue(line, "超过上限的连接应该收到错误")
+        reply = proto.decode(line)
+        self.assertEqual(reply["error"]["code"], proto.ERR_TOO_MANY_SESSIONS)
+
+
+WORKER_WRITE_CANCEL_SCRIPT = '''# -*- coding: utf-8 -*-
+"""审查 F18：worker 写盘阶段的取消位检查。
+
+必须跑在子进程里：worker.py 导入时会把 stdout 改成 stderr、协议走 dup 出来的 fd。
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, "__SRC__")
+
+from stemdeck import worker
+
+
+class Tensor(object):
+    def __init__(self, n):
+        self.shape = (2, n)
+
+    def abs(self):
+        return self
+
+    def max(self):
+        return 0.5
+
+
+class FakeCuda(object):
+    def is_available(self):
+        return False
+
+    def reset_peak_memory_stats(self):
+        pass
+
+    def max_memory_allocated(self):
+        return 0
+
+
+class FakeTorch(object):
+    cuda = FakeCuda()
+
+
+class FakeEngine(object):
+    device = "cpu"
+    sample_rate = 48000
+
+    def __init__(self, cancel_at=None):
+        self.cancel_at = cancel_at
+
+    def separate(self, wav, progress=None, cancel=None):
+        if progress:
+            progress(1, 1)
+        if self.cancel_at == "after_separate":
+            worker._CANCEL.set()
+        return {"speech": Tensor(10), "music": Tensor(10)}
+
+    def filter_tracks(self, stems, tracks):
+        return stems
+
+
+class FakeAudio(object):
+    def __init__(self, cancel_at=None):
+        self.cancel_at = cancel_at
+        self.written = []
+
+    def load_audio(self, path, sr):
+        return Tensor(10), sr
+
+    def save_wav(self, path, tensor, sr, overwrite=False):
+        with open(path, "wb") as fh:
+            fh.write(b"stub")
+        self.written.append(path)
+        if self.cancel_at == "first_track" and len(self.written) == 1:
+            worker._CANCEL.set()
+        if self.cancel_at == "last_track" and len(self.written) == 2:
+            worker._CANCEL.set()
+        return path
+
+
+class Cancelled(Exception):
+    pass
+
+
+def run(cancel_at, base):
+    tag = cancel_at or "none"
+    tmp_dir = os.path.join(base, "tmp_%s" % tag)
+    out_dir = os.path.join(base, "out_%s" % tag)
+    os.makedirs(tmp_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    events = []
+    worker.emit = lambda obj: events.append(obj)
+    worker.S.engine = FakeEngine(cancel_at)
+    worker.S.key = ("bandit_multi", "cpu")
+    worker._CANCEL.clear()
+    with worker._CANCEL_LOCK:
+        worker._CANCEL_JOBS.clear()
+        worker._CURRENT_JOB[0] = "job-probe"
+    audio = FakeAudio(cancel_at)
+    msg = {"job": {"job_id": "job-probe", "input": os.path.join(base, "in.wav"),
+                   "out_dir": out_dir, "tmp_dir": tmp_dir,
+                   "model_id": "bandit_multi", "device": "cpu",
+                   "tracks": None, "overwrite": False}}
+    raised = None
+    try:
+        worker._op_run(msg, FakeTorch(), audio, Cancelled)
+    except Cancelled:
+        raised = "Cancelled"
+    except Exception as exc:
+        raised = "%s: %s" % (type(exc).__name__, exc)
+    worker._CANCEL.clear()
+    with worker._CANCEL_LOCK:
+        worker._CURRENT_JOB[0] = None
+    return {"cancel_at": tag, "raised": raised,
+            "result_events": len([e for e in events if e.get("event") == "result"]),
+            "written": len(audio.written),
+            "tmp_left": os.path.isdir(tmp_dir),
+            "out_files": sorted(os.listdir(out_dir))}
+
+
+base = sys.argv[1]
+report = [run(None, base), run("after_separate", base),
+          run("first_track", base), run("last_track", base)]
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(report, fh, ensure_ascii=False)
+'''
+
+
+class TestWorkerWriteCancel(ServeTestCase):
+    """审查 F18：写盘前/中/后都必须看取消位，取消后不许再报 result。"""
+
+    def test_cancel_during_writing_never_reports_result(self):
+        script = os.path.join(self.tmp, "probe_write_cancel.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(WORKER_WRITE_CANCEL_SCRIPT.replace("__SRC__", SRC))
+        verdict = os.path.join(self.tmp, "verdict.json")
+        base = os.path.join(self.tmp, "probe")
+        os.makedirs(base, exist_ok=True)
+        proc = subprocess.run([sys.executable, script, base, verdict],
+                              capture_output=True, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stderr.decode("utf-8", "replace"))
+        with open(verdict, "r", encoding="utf-8") as fh:
+            report = {row["cancel_at"]: row for row in json.load(fh)}
+
+        control = report["none"]
+        self.assertIsNone(control["raised"], control)
+        self.assertEqual(control["result_events"], 1)
+        self.assertEqual(control["written"], 2)
+
+        for tag in ("after_separate", "first_track", "last_track"):
+            row = report[tag]
+            self.assertEqual(row["raised"], "Cancelled", row)
+            self.assertEqual(row["result_events"], 0,
+                             "%s：取消后不许再报 result" % tag)
+            self.assertFalse(row["tmp_left"], "%s：临时目录必须清掉" % tag)
+            self.assertEqual(row["out_files"], [], "%s：输出目录必须干净" % tag)
+        self.assertEqual(report["after_separate"]["written"], 0,
+                         "推理后取消：一轨都不该写")
+        self.assertEqual(report["first_track"]["written"], 1,
+                         "写到一半取消：已写的这一轨必须作废")
+        self.assertEqual(report["last_track"]["written"], 2,
+                         "最后一轨写完才取消：同样不许报 result")
 
 
 if __name__ == "__main__":

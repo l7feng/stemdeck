@@ -57,6 +57,8 @@ ERR_MODEL_UNAVAILABLE = "model_unavailable"
 ERR_JOB_NOT_FOUND = "job_not_found"
 ERR_QUEUE_FULL = "queue_full"
 ERR_WORKER_DIED = "worker_died"
+ERR_DEVICE_UNAVAILABLE = "device_unavailable"
+ERR_TOO_MANY_SESSIONS = "too_many_sessions"
 ERR_INTERNAL = "internal"
 
 # 任务状态

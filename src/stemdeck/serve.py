@@ -66,6 +66,8 @@ class ServeConfig:
     load_timeout: float = 900.0
     spawn_timeout: float = 300.0
     max_queue: int = 32
+    handshake_timeout: float = 10.0   # 连上之后多久内必须完成 hello（审查 F2）
+    max_sessions: int = 16             # 并发连接上限（审查 F2）
     log_file: str = ""
     log_level: str = "info"
     token: str = ""
@@ -140,8 +142,24 @@ def gpu_info():
 
 # -- 会话 ---------------------------------------------------------------
 
+_CLOSE = object()          # 写线程的收尾哨兵
+
+
 class Session(object):
-    """一个客户端连接。事件与应答都走同一个发送队列，保证顺序。"""
+    """一个客户端连接。
+
+    应答与事件走**两条通道**（审查 F8）：
+      * ``respq`` 无界 —— 应答永不丢。wait 的终态回包、shutdown 回执、握手错误都在这里，
+        慢客户端把事件队列灌满也不会把它们挤掉（否则客户端会永久挂着）。
+      * ``evq`` 有界（``EVENT_QUEUE_SIZE``）—— 进度/状态事件可以丢，丢了计数并告警，
+        慢客户端不能把服务拖死。
+
+    写线程每次循环先看应答再看事件：应答优先，事件也不会饿死。
+    """
+
+    EVENT_QUEUE_SIZE = 4096
+    RESP_QUEUE_WARN = 1000          # 应答积压到这个量级就告警（说明客户端基本不读）
+    RESP_QUEUE_HARD = 100000        # 再多就判定客户端已死：关连接，不让内存无限涨
 
     def __init__(self, sid, sock, addr, logger):
         self.id = sid
@@ -151,7 +169,8 @@ class Session(object):
         self.authed = False
         self.client = ""
         self.closed = threading.Event()
-        self.outq = queue.Queue(maxsize=4096)
+        self.respq = queue.Queue()                       # 应答：无界，不丢
+        self.evq = queue.Queue(maxsize=self.EVENT_QUEUE_SIZE)   # 事件：有界，可丢
         self.dropped = 0
         self._writer = None
 
@@ -160,21 +179,51 @@ class Session(object):
                                         name="sess-%s" % self.id, daemon=True)
         self._writer.start()
 
-    def send(self, msg):
+    def send_response(self, msg):
+        """应答：永不丢。客户端已经断开时返回 False。"""
         if self.closed.is_set():
-            return
+            return False
+        self.respq.put(msg)
+        pending = self.respq.qsize()
+        if pending == self.RESP_QUEUE_WARN or pending % (self.RESP_QUEUE_WARN * 10) == 0:
+            self.log.warn("session_response_backlog", session=self.id, pending=pending)
+        if pending > self.RESP_QUEUE_HARD:
+            self.log.error("session_response_overflow", session=self.id, pending=pending,
+                           note="客户端长期不读应答，关闭连接")
+            self.close()
+            return False
+        return True
+
+    def send_event(self, msg):
+        """事件：队列满就丢，丢了要计数告警。"""
+        if self.closed.is_set():
+            return False
         try:
-            self.outq.put_nowait(msg)
+            self.evq.put_nowait(msg)
+            return True
         except queue.Full:
             self.dropped += 1
-            if self.dropped in (1, 100):
+            if self.dropped in (1, 100) or self.dropped % 1000 == 0:
                 self.log.warn("session_event_dropped", session=self.id,
                               dropped=self.dropped)
+            return False
+
+    def send(self, msg):
+        """按消息形状自动分通道：有 ``event`` 的是事件，其余（应答/错误）走应答通道。"""
+        if "event" in msg and "ok" not in msg:
+            return self.send_event(msg)
+        return self.send_response(msg)
 
     def _write_loop(self):
         while True:
-            item = self.outq.get()
-            if item is None:
+            try:
+                item = self.respq.get_nowait()          # 应答优先
+            except queue.Empty:
+                try:
+                    item = self.evq.get(timeout=0.05)   # 没有应答就等事件
+                except queue.Empty:
+                    continue
+            if item is _CLOSE:
                 break
             try:
                 self.sock.sendall(proto.encode(item))
@@ -187,10 +236,7 @@ class Session(object):
         if self.closed.is_set():
             return
         self.closed.set()
-        try:
-            self.outq.put_nowait(None)
-        except queue.Full:
-            pass
+        self.respq.put(_CLOSE)          # 无界队列，不会因为满而丢哨兵
         if self._writer is not None:
             self._writer.join(timeout=2.0)   # 先让队列里的消息发完
         try:
@@ -443,7 +489,7 @@ class Service(object):
                 worker = self.worker
             if worker is not None:
                 worker.kill_tree()
-        self._unload_worker("shutdown")
+        self._unload_worker("shutdown", force=True)
         for th in self.threads:
             th.join(timeout=10)
         self._abort_waiters()
@@ -553,6 +599,16 @@ class Service(object):
         params = dict(params or {})
         params.setdefault("device", self.cfg.device)
         job_params = proto.normalize_job(params)      # 校验失败抛 ProtocolError
+        # 技术防线 #5：不做静默 CPU 回退。子进程已经报过环境、且明确没有 CUDA 时，
+        # 请求 device=cuda 直接拒绝，而不是等加载完再悄悄跑 CPU。
+        # （env_info 还没探到时——服务刚起、第一个任务——只能等 _ensure_worker 里的复核，
+        #   那里会把偏差记成 warning 并广播给客户端。）
+        if job_params["device"] == "cuda" and self.env_info \
+                and not self.env_info.get("cuda"):
+            raise proto.ProtocolError(
+                proto.ERR_DEVICE_UNAVAILABLE,
+                "请求 device=cuda，但推理子进程报告本机没有可用的 CUDA",
+                "不做静默 CPU 回退：改用 device=cpu，或修好 CUDA 后重启服务")
         missing = registry.check(job_params["model_id"])
         if missing:
             raise proto.ProtocolError(
@@ -582,15 +638,22 @@ class Service(object):
 
     def _cancel(self, job_id):
         job = self._get_job(job_id)
-        if job.state in proto.TERMINAL_STATES:
+        if job.done_event.is_set():
             return {"job": job.to_dict(), "already_finished": True}
-        job.cancel_requested = True
-        if job.state == proto.ST_QUEUED:
-            with self.queue_cv:
+        # 审查 F15：排队中取消必须「锁内原子地判状态 + 移除」。
+        # 执行线程 pop 之后、_set_state 之前，state 还是 queued——这时如果只看 state 就
+        # 直接 _finish(CANCELLED)，执行线程随后会再 _finish(DONE)，任务状态被覆盖。
+        # 所以：只有在同一个 queue_cv 临界区里真的把任务从 pending 里摘掉，才算排队中取消。
+        dequeued = False
+        with self.queue_cv:
+            if job.state == proto.ST_QUEUED:
                 try:
                     self.pending.remove(job)
+                    dequeued = True
                 except ValueError:
-                    pass
+                    dequeued = False      # 已被执行线程取走 → 按运行中取消处理
+        job.cancel_requested = True
+        if dequeued:
             self.log.info("job_cancel_queued", job_id=job.id)
             self._finish(job, proto.ST_CANCELLED, note="排队中取消，未执行")
             return {"job": job.to_dict(), "cancelled": True}
@@ -724,10 +787,17 @@ class Service(object):
                         "message": "%s: %s" % (type(exc).__name__, exc)})
 
     def _execute(self, job):
-        self.busy_job = job
+        with self.worker_lock:
+            self.busy_job = job
         job.started = time.time()
         self.last_used = job.started
         try:
+            # 审查 F15：任务可能在排队→执行的窗口里已经被取消（cancel 拿不到 pending 里的它）。
+            # 这里先看一眼，别白加载一次模型。
+            if job.cancel_requested:
+                self.log.info("job_cancel_before_start", job_id=job.id)
+                self._finish(job, proto.ST_CANCELLED, note="已取消（开始执行前）")
+                return
             self._set_state(job, proto.ST_LOADING)
             missing = registry.check(job.params["model_id"])
             if missing:
@@ -771,7 +841,8 @@ class Service(object):
                 "traceback": traceback.format_exc()})
         finally:
             self._cancel_timer(job)
-            self.busy_job = None
+            with self.worker_lock:
+                self.busy_job = None
             self.last_used = time.time()
 
     def _cancel_timer(self, job):
@@ -786,7 +857,16 @@ class Service(object):
         self.broadcast(proto.make_event(proto.EV_STATE, job.id, {"state": state}))
 
     def _finish(self, job, state, error=None, timing=None, note=""):
+        """把任务收尾。**幂等**：同一个任务只收一次尾。
+
+        审查 F15：取消线程与执行线程可能同时收尾（排队取消 vs 执行完、软取消 vs 硬杀）。
+        这里在 jobs_lock 里「判 done_event + 写状态 + 置 done_event」一次做完，
+        后到的 _finish 直接返回 False，不会把 cancelled 覆盖成 done。
+        """
         with self.jobs_lock:
+            if job.done_event.is_set():
+                self.log.debug("job_finish_ignored", job_id=job.id, state=state)
+                return False
             job.state = state
             job.finished = time.time()
             if error:
@@ -795,9 +875,9 @@ class Service(object):
                 job.timing.update(timing)
             if note:
                 job.note = note
+            job.done_event.set()      # 锁内置位：别的线程拿到锁时一定看得见
         self._cancel_timer(job)
         self._cleanup_tmp(job)
-        job.done_event.set()
         self.log.info("job_%s" % state, job_id=job.id,
                       model=job.params.get("model_id"),
                       client=job.params.get("client"),
@@ -807,12 +887,19 @@ class Service(object):
         self.broadcast(proto.make_event(proto.EV_STATE, job.id,
                                         {"state": state, "job": job.to_dict()}))
         self._flush_waiters(job)
+        return True
 
     def _cleanup_tmp(self, job):
-        if job.tmp_dir and os.path.isdir(job.tmp_dir):
-            shutil.rmtree(job.tmp_dir, ignore_errors=True)
-        if job.tmp_dir:
-            self._inflight_remove(job.tmp_dir)
+        tmp_dir = job.tmp_dir
+        if not tmp_dir:
+            return
+        if os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if os.path.isdir(tmp_dir):
+            # 还没删干净（worker 还开着文件）：保留 inflight 登记，下次启动 sweep_inflight 清。
+            self.log.warn("tmp_dir_not_removed", job_id=job.id, tmp_dir=tmp_dir)
+        else:
+            self._inflight_remove(tmp_dir)
         job.tmp_dir = ""
 
     # -- 临时目录登记（服务被强杀后不留半成品） ---------------------------
@@ -873,27 +960,95 @@ class Service(object):
         return removed
 
     def _commit_outputs(self, job, ev):
+        """把 worker 写好的产物转正。
+
+        审查 F17（事务）与 F18（写盘阶段取消）：
+          1. 先复查取消：写盘期间被取消就一个产物都不转正；
+          2. 第一阶段：每个产物先改成 ``.stemdeck_commit_<job>_<n>`` 临时名
+             —— 此时一个正式文件都没动；
+          3. 第二阶段：全部改好名之后才统一转正；任何一个失败（或中途又被取消）
+             就整体回滚：已转正的删掉/还原旧文件，剩下的临时名删掉。
+        """
+        if job.cancel_requested or job.done_event.is_set():
+            self.log.info("commit_skipped_cancelled", job_id=job.id)
+            self._finish(job, proto.ST_CANCELLED, note="已取消（输出未提交）")
+            return
         out_dir = job.params["out_dir"]
         base = os.path.splitext(os.path.basename(job.params["input"]))[0]
-        outputs = []
-        for item in ev.get("outputs", []):
-            src = item.get("tmp")
-            if not src or not os.path.isfile(src):
-                raise RuntimeError("子进程报告的输出文件不存在：%r" % src)
-            name = item.get("name") or proto.final_name(
-                out_dir, base, item["key"], job.params["overwrite"])
-            final = os.path.join(out_dir, name)
-            if os.path.exists(final) and not job.params["overwrite"]:
-                name = proto.final_name(out_dir, base, item["key"], False)
+        staged = []        # [(stage, final, item, name)]
+        try:
+            for item in ev.get("outputs", []):
+                src = item.get("tmp")
+                if not src or not os.path.isfile(src):
+                    raise RuntimeError("子进程报告的输出文件不存在：%r" % src)
+                name = item.get("name") or proto.final_name(
+                    out_dir, base, item["key"], job.params["overwrite"])
                 final = os.path.join(out_dir, name)
-            os.replace(src, final)     # 临时目录在 out_dir 内，同卷改名
-            outputs.append({
-                "key": item["key"], "name": name, "path": final,
-                "seconds": item.get("seconds"), "peak": item.get("peak"),
-                "sha256": item.get("sha256"),
-            })
-        job.outputs = outputs
+                if os.path.exists(final) and not job.params["overwrite"]:
+                    name = proto.final_name(out_dir, base, item["key"], False)
+                    final = os.path.join(out_dir, name)
+                if any(row[1] == final for row in staged):
+                    raise RuntimeError("两个轨道算出了同一个输出名：%s" % name)
+                stage = os.path.join(out_dir, ".stemdeck_commit_%s_%d"
+                                     % (job.id, len(staged)))
+                os.replace(src, stage)     # 临时目录与 out_dir 同卷，改名是原子的
+                staged.append((stage, final, item, name))
+        except Exception:
+            self._rollback_commit([], staged)
+            raise
+
+        promoted = []     # [(final, backup)]
+        abort = None
+        cancelled = False
+        for stage, final, item, name in staged:
+            if job.cancel_requested:
+                cancelled = True
+                break
+            backup = ""
+            try:
+                if os.path.exists(final):
+                    if not job.params["overwrite"]:
+                        raise RuntimeError("输出文件已存在且未允许覆盖：%s" % final)
+                    # 允许覆盖：先把旧文件挪开，转正失败时还能还原
+                    backup = final + ".stemdeck_rollback_%s" % job.id
+                    os.replace(final, backup)
+                os.replace(stage, final)
+            except Exception as exc:
+                abort = exc
+                break
+            promoted.append((final, backup))
+
+        if cancelled or abort is not None:
+            self._rollback_commit(promoted, staged)
+            if cancelled:
+                self.log.info("commit_aborted_cancelled", job_id=job.id)
+                self._finish(job, proto.ST_CANCELLED, note="已取消（输出未提交）")
+                return
+            raise abort
+
+        job.outputs = [{
+            "key": item["key"], "name": name, "path": final,
+            "seconds": item.get("seconds"), "peak": item.get("peak"),
+            "sha256": item.get("sha256"),
+        } for _stage, final, item, name in staged]
         self._finish(job, proto.ST_DONE, timing=ev.get("timing"))
+
+    def _rollback_commit(self, promoted, staged):
+        """回滚一次提交：已转正的还原/删除，剩下的临时名删掉，输出目录不留半成品。"""
+        for final, backup in promoted:
+            try:
+                if backup and os.path.isfile(backup):
+                    os.replace(backup, final)      # 还原被覆盖的旧文件
+                elif os.path.isfile(final):
+                    os.remove(final)
+            except OSError as exc:
+                self.log.warn("commit_rollback_failed", final=final, error=str(exc))
+        for stage, _final, _item, _name in staged:
+            try:
+                if os.path.isfile(stage):
+                    os.remove(stage)
+            except OSError as exc:
+                self.log.warn("commit_stage_cleanup_failed", stage=stage, error=str(exc))
 
     # -- 子进程管理 -----------------------------------------------------
     def _spawn_worker(self):
@@ -997,7 +1152,12 @@ class Service(object):
                               device=ev.get("device"), cached=ev.get("cached"),
                               seconds=round(time.time() - t0, 2))
                 if device == "cuda" and ev.get("device") != "cuda":
+                    # 技术防线 #5：偏差必须显式化——记进任务的 warnings、广播 warning 事件、
+                    # 服务日志打 warn。客户端（CLI / 独立版 / 插件壳）必须把 warnings 打出来，
+                    # 不允许「悄悄跑 CPU」。
                     job.warnings.append("请求 cuda，但实际在 %s 上推理" % ev.get("device"))
+                    self.log.warn("device_mismatch", job_id=job.id, requested=device,
+                                  actual=ev.get("device"), model=model_id)
                     self.broadcast(proto.make_event(
                         proto.EV_WARNING, job.id,
                         {"message": job.warnings[-1]}))
@@ -1130,18 +1290,38 @@ class Service(object):
             idle = time.time() - self.last_used
             if idle < self.cfg.idle_timeout:
                 return
-        self._unload_worker("idle", idle_seconds=idle)
+        # 审查 F16：把「刚才看到的那个 worker」一起传下去，_unload_worker 拿到 op_lock 之后
+        # 要复查 busy_job 与 worker 身份，两样都对得上才真关。
+        self._unload_worker("idle", idle_seconds=idle, expect_worker=worker)
 
-    def _unload_worker(self, reason, idle_seconds=None):
+    def _unload_worker(self, reason, idle_seconds=None, expect_worker=None, force=False):
+        """关掉推理子进程（释放显存）。
+
+        审查 F16：等 op_lock 的这段时间里可能已经来了新任务（执行线程在 _ensure_worker 里
+        也要拿这把锁）。所以拿到锁之后必须复查：
+          * busy_job 必须是空的 —— 有任务在跑/正在起 worker，绝不能关；
+          * self.worker 必须还是 _maybe_unload 当时看到的那个 —— 换了就说明已经重建过了。
+        任一条不满足就放弃卸载（force=True 的停机路径除外）。
+        """
         if not self.op_lock.acquire(timeout=15):
             self.log.warn("unload_skipped_busy", reason=reason)
             return False
         try:
             with self.worker_lock:
                 worker = self.worker
+                if worker is None:
+                    return False
+                if not force:
+                    if self.busy_job is not None:
+                        self.log.info("unload_skipped_new_job", reason=reason,
+                                      job_id=self.busy_job.id,
+                                      worker_pid=worker.pid)
+                        return False
+                    if expect_worker is not None and worker is not expect_worker:
+                        self.log.info("unload_skipped_worker_changed", reason=reason,
+                                      worker_pid=worker.pid)
+                        return False
                 self.worker = None
-            if worker is None:
-                return False
             self.log.info("model_unload_begin", reason=reason, worker_pid=worker.pid,
                           idle_seconds=round(idle_seconds, 1) if idle_seconds else None)
             worker.close()
@@ -1207,6 +1387,25 @@ class Server(object):
                     continue
                 except OSError:
                     break
+                # 审查 F2：并发连接要有上限，否则一堆半开连接能把线程和内存占满。
+                with self.service.sessions_lock:
+                    live = len(self.service.sessions)
+                if live >= self.cfg.max_sessions:
+                    self.log.warn("reject_too_many_sessions", count=live,
+                                  limit=self.cfg.max_sessions,
+                                  peer=addr[0] if addr else "")
+                    try:
+                        conn.sendall(proto.encode(proto.make_error(
+                            None, proto.ERR_TOO_MANY_SESSIONS,
+                            "并发连接已达上限（%d），连接已关闭" % self.cfg.max_sessions,
+                            "等服务上的任务结束或关掉多余客户端再重连")))
+                    except OSError:
+                        pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 threading.Thread(target=self._handle, args=(conn, addr),
                                  name="conn", daemon=True).start()
         finally:
@@ -1245,9 +1444,23 @@ class Server(object):
         self.log.info("conn_open", session=sess.id, peer=peer)
         reader = None
         try:
+            # 审查 F2：握手限时。连上之后 handshake_timeout 秒内必须发 hello，
+            # 否则回 unauthorized 并断开——不能让一条半开连接把读线程永久挂住。
+            conn.settimeout(self.cfg.handshake_timeout)
             reader = conn.makefile("rb")
             while not sess.closed.is_set():
-                line = reader.readline(proto.MAX_LINE + 1)
+                try:
+                    line = reader.readline(proto.MAX_LINE + 1)
+                except socket.timeout:
+                    if not sess.authed:
+                        self.log.warn("handshake_timeout", session=sess.id, peer=peer,
+                                      seconds=self.cfg.handshake_timeout)
+                        sess.send(proto.make_error(
+                            None, proto.ERR_UNAUTHORIZED,
+                            "握手超时：连接后 %.0f s 内没有收到 hello"
+                            % self.cfg.handshake_timeout,
+                            "先读 %s 里的 token，再发 hello" % proto.serve_file()))
+                    break
                 if not line:
                     break
                 if len(line) > proto.MAX_LINE:
@@ -1266,6 +1479,7 @@ class Server(object):
                 if not sess.authed:
                     if not self._do_hello(sess, req, op):
                         break
+                    conn.settimeout(None)     # 握手通过：之后按连接存活读，不再限时
                     continue
                 if req.get("session") != sess.id:
                     sess.send(proto.make_error(
@@ -1349,6 +1563,10 @@ def build_parser():
                    help="空载多少秒后卸载模型（显存回落）；0＝不卸载")
     p.add_argument("--cancel-grace", type=float, default=proto.DEFAULT_CANCEL_GRACE,
                    help="软取消超期多少秒后硬杀推理子进程")
+    p.add_argument("--max-sessions", type=int, default=16,
+                   help="并发连接上限；超过的连接直接回 too_many_sessions 并关闭")
+    p.add_argument("--handshake-timeout", type=float, default=10.0,
+                   help="握手限时：连上之后多少秒内必须发 hello")
     p.add_argument("--log-file", default="",
                    help="结构化日志文件，默认 <运行期目录>/serve.log")
     p.add_argument("--log-level", default="info", choices=["debug", "info", "warn", "error"])
@@ -1359,6 +1577,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     cfg = ServeConfig(host=args.host, port=args.port, device=args.device,
                       idle_timeout=args.idle_timeout, cancel_grace=args.cancel_grace,
+                      max_sessions=args.max_sessions,
+                      handshake_timeout=args.handshake_timeout,
                       log_file=args.log_file, log_level=args.log_level)
     server = Server(cfg)
     try:

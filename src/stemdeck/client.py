@@ -52,9 +52,22 @@ class ServeTimeout(ServeError):
         super().__init__("timeout", message, hint)
 
 
+# 设计值与「判定余量」分开（测试报告低问题 9）：
+# 实测 wait 30.013 s、status 30.001 s 正好压在 30 s 的设计边界上——服务端刚好在边界回包时，
+# 客户端会把它误判成超时。所以判定用 timeout + grace，请求 deadline 与服务端 deadline
+# 之间留出余量；wait 的服务端 deadline 始终比客户端早一个 grace。
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_HEARTBEAT = 10.0
+DEFAULT_CONNECT_TIMEOUT = 5.0
+DEFAULT_GRACE = 5.0
+DEFAULT_MAX_WAIT = 3600.0     # wait(timeout=None) 的兜底上限：服务假死也不会永久挂着
+
+
 class Client(object):
     def __init__(self, host=None, port=None, token=None, client="python",
-                 timeout=30.0, heartbeat=10.0, connect_timeout=5.0):
+                 timeout=DEFAULT_TIMEOUT, heartbeat=DEFAULT_HEARTBEAT,
+                 connect_timeout=DEFAULT_CONNECT_TIMEOUT, grace=DEFAULT_GRACE,
+                 max_wait=DEFAULT_MAX_WAIT):
         self.host = host
         self.port = port
         self.token = token
@@ -62,12 +75,16 @@ class Client(object):
         self.timeout = timeout
         self.heartbeat = heartbeat
         self.connect_timeout = connect_timeout
+        self.grace = grace
+        self.max_wait = max_wait
         self.sock = None
         self.session = None
         self.server_info = {}
         self.on_progress = None
         self.on_state = None
         self.on_event = None
+        self.on_warning = None
+        self.warnings = []            # 收到的 warning 事件原文（技术防线 #5：不能悄悄吞掉）
         self.last_callback_error = None
         self._buf = b""
         self._hb_sent_at = None
@@ -111,6 +128,7 @@ class Client(object):
             pass
         self.sock = None
         self._buf = b""
+        self._hb_sent_at = None
         self.session = None
 
     def __enter__(self):
@@ -143,6 +161,13 @@ class Client(object):
                 self.on_progress(jid, data)
             elif ev == proto.EV_STATE and self.on_state:
                 self.on_state(jid, data)
+            elif ev == proto.EV_WARNING:
+                # 审查 F42：warning 必须留痕，客户端不能悄悄吞掉（例如「请求 cuda 实际跑 cpu」）。
+                text = data.get("message") or ""
+                if text:
+                    self.warnings.append(text)
+                if self.on_warning:
+                    self.on_warning(jid, data)
             if self.on_event:
                 self.on_event(msg)
         except Exception as exc:      # 回调出错不能破坏协议循环
@@ -179,31 +204,41 @@ class Client(object):
             self._buf += chunk
 
     def request(self, op, params=None, token=None, timeout=None):
-        """发一个请求并等它的应答；期间收到的事件转给回调。"""
+        """发一个请求并等它的应答；期间收到的事件转给回调。
+
+        审查 F8：超时即关连接回错误——不留一条「服务端可能还在往里写」的半死连接，
+        后续请求必须重新握手，不会把迟到的旧应答当成新应答。
+        """
         if self.sock is None:
             self.connect()
         req_id = self._next_id()
         self._send(proto.make_request(op, params, req_id=req_id,
                                       session=self.session, token=token))
         limit = self.timeout if timeout is None else timeout
-        deadline = time.time() + limit if limit else float("inf")
+        deadline = time.time() + limit + self.grace if limit else float("inf")
         last_io = time.time()
         while True:
             line = self._read_line(deadline)
             if line is None:
-                if time.time() > deadline:
-                    raise ServeTimeout("等待服务应答超时（%.0f s）：%s" % (limit, op))
-                idle = time.time() - last_io
+                now = time.time()
+                if now > deadline:
+                    self.close()
+                    raise ServeTimeout(
+                        "等待服务应答超时（%.0f s + %.0f s 宽限）：%s"
+                        % (limit, self.grace, op))
+                idle = now - last_io
                 if (self.heartbeat and idle >= self.heartbeat
                         and op != proto.OP_HELLO and self.session):
-                    if (self._hb_sent_at
-                            and time.time() - self._hb_sent_at > self.heartbeat * 2):
-                        raise ConnectionLost("服务无响应（心跳超时 %.0f s）" % idle)
-                    if not self._hb_sent_at:
+                    if self._hb_sent_at is None:
                         self._send(proto.make_request(
                             proto.OP_PING, {}, req_id=self._next_id(),
                             session=self.session))
-                        self._hb_sent_at = time.time()
+                        self._hb_sent_at = now
+                    elif now - self._hb_sent_at > self.heartbeat * 2 + self.grace:
+                        # 心跳发出去之后两个周期（外加宽限）都没有任何数据回来：服务假死
+                        waited = now - self._hb_sent_at
+                        self.close()
+                        raise ConnectionLost("服务无响应（心跳超时 %.0f s）" % waited)
                 continue
             last_io = time.time()
             self._hb_sent_at = None
@@ -249,20 +284,27 @@ class Client(object):
     def shutdown(self):
         return self.request(proto.OP_SHUTDOWN, timeout=5.0)
 
-    def wait(self, job_id, on_progress=None, on_state=None, timeout=None):
+    def wait(self, job_id, on_progress=None, on_state=None, on_warning=None,
+             timeout=None):
         """等任务到终态。
 
-        timeout=None 表示一直等：长任务（加载模型 + 推理）可能跑几分钟，
-        不能套用单次请求的 self.timeout；服务假死靠心跳 ping 发现。
+        timeout=None 表示「一直等」，但不是无限期：服务端按 ``max_wait`` 登记等待到期，
+        客户端的请求 deadline 再多一个 ``grace``。这样即使服务端的终态回包丢了
+        （审查 F8），客户端也会拿到明确的 ServeTimeout 并关掉连接，而不是永久挂着。
         """
         if on_progress is not None:
             self.on_progress = on_progress
         if on_state is not None:
             self.on_state = on_state
+        if on_warning is not None:
+            self.on_warning = on_warning
         params = {"job_id": job_id}
         if timeout is not None:
             params["timeout"] = float(timeout)     # 让服务端也能按期清掉等待登记
-        limit = float("inf") if timeout is None else timeout
+            limit = float(timeout)
+        else:
+            params["timeout"] = float(self.max_wait)
+            limit = float(self.max_wait)
         result = self.request(proto.OP_WAIT, params, timeout=limit)
         job = result.get("job") or {}
         if result.get("pending"):
@@ -270,10 +312,11 @@ class Client(object):
         return job
 
 
-def run_job(client="cli", on_progress=None, on_state=None, timeout=None, **params):
+def run_job(client="cli", on_progress=None, on_state=None, on_warning=None,
+            timeout=None, **params):
     """连服务 → 提交 → 等完成 → 断开。返回任务字典（含 outputs 与 timing）。"""
     with Client(client=client) as cli:
         submitted = cli.submit(**params)
         job = cli.wait(submitted["job_id"], on_progress=on_progress,
-                       on_state=on_state, timeout=timeout)
+                       on_state=on_state, on_warning=on_warning, timeout=timeout)
     return job
