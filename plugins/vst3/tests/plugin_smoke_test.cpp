@@ -139,7 +139,7 @@ int main (int argc, char** argv)
 		if (info.id == kParamModel)
 		{
 			sawModel = true;
-			CHECK (title == "Model");
+			CHECK (title == "模型");
 			CHECK (info.stepCount == static_cast<int32> (kModelCount) - 1);
 			CHECK ((info.flags & ParameterInfo::kIsList) != 0);
 			CHECK ((info.flags & ParameterInfo::kCanAutomate) != 0);
@@ -148,37 +148,40 @@ int main (int argc, char** argv)
 		else if (info.id == kParamQuality)
 		{
 			sawQuality = true;
-			CHECK (title == "Quality");
+			CHECK (title == "质量");
 			CHECK (info.stepCount == static_cast<int32> (kQualityCount) - 1);
 		}
 		else if (info.id == kParamDevice)
 		{
 			sawDevice = true;
-			CHECK (title == "Device");
+			CHECK (title == "设备");
 			CHECK (info.stepCount == 1);
 		}
 		else if (info.id == kParamOverwrite)
 		{
 			sawOverwrite = true;
-			CHECK (title == "Overwrite");
+			CHECK (title == "覆盖");
 			CHECK (info.stepCount == 1);
 			CHECK (info.defaultNormalizedValue == 0.0);
 		}
 		else if (info.id == kParamProgress)
 		{
 			sawProgress = true;
-			CHECK (title == "Progress");
+			CHECK (title == "进度");
 			CHECK (info.stepCount == kStepCountContinuous);
 			CHECK ((info.flags & ParameterInfo::kIsReadOnly) != 0);
 		}
 		else if (StemDeck::isTrackParam (info.id))
 		{
+			// 轨道参数标题／取值按 2026-12-09 定稿的 zh-CN 文案核对（stemdeckstrings.cpp）。
+			static const char* const kTrackTitles[kTrackCount] = {
+			    "语音", "音乐", "音效", "人声", "伴奏", "鼓", "贝斯", "其他"};
 			const size_t index = info.id - kParamTrackFirst;
 			CHECK (index < kTrackCount);
 			if (index < kTrackCount)
 			{
 				sawTrack[index] = true;
-				CHECK (title == kTracks[index].title);
+				CHECK (title == kTrackTitles[index]);
 				CHECK (info.stepCount == 1);
 				CHECK (info.defaultNormalizedValue == 1.0); // 默认全开
 			}
@@ -205,9 +208,11 @@ int main (int argc, char** argv)
 		CHECK (toUtf8 (text) == "Demucs");
 
 		CHECK (controller->getParamStringByValue (kParamQuality, 0.0, text) == kResultTrue);
-		CHECK (toUtf8 (text) == "Standard");
+		CHECK (toUtf8 (text) == "标准");
+		CHECK (controller->getParamStringByValue (kParamQuality, 0.5, text) == kResultTrue);
+		CHECK (toUtf8 (text) == "精细（未接服务）");
 		CHECK (controller->getParamStringByValue (kParamQuality, 1.0, text) == kResultTrue);
-		CHECK (toUtf8 (text) == "Fast");
+		CHECK (toUtf8 (text) == "快速（未接服务）");
 
 		CHECK (controller->getParamStringByValue (kParamDevice, 0.0, text) == kResultTrue);
 		CHECK (toUtf8 (text) == "GPU");
@@ -215,9 +220,15 @@ int main (int argc, char** argv)
 		CHECK (toUtf8 (text) == "CPU");
 
 		CHECK (controller->getParamStringByValue (kParamTrackFirst, 0.0, text) == kResultTrue);
-		CHECK (toUtf8 (text) == "Off");
+		CHECK (toUtf8 (text) == "关");
 		CHECK (controller->getParamStringByValue (kParamTrackFirst, 1.0, text) == kResultTrue);
-		CHECK (toUtf8 (text) == "On");
+		CHECK (toUtf8 (text) == "开");
+
+		// 覆盖参数的取值
+		CHECK (controller->getParamStringByValue (kParamOverwrite, 0.0, text) == kResultTrue);
+		CHECK (toUtf8 (text) == "关");
+		CHECK (controller->getParamStringByValue (kParamOverwrite, 1.0, text) == kResultTrue);
+		CHECK (toUtf8 (text) == "开");
 
 		// 反向：字符串 → 归一化值
 		ParamValue value = -1.0;

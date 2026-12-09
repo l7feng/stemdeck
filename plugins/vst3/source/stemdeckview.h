@@ -46,7 +46,7 @@ class StemDeckView : public Steinberg::CPluginView, public Steinberg::IPlugViewC
 public:
 	// 设计尺寸（DIP）。实际像素尺寸＝设计尺寸 × 缩放。
 	static constexpr Steinberg::int32 kDesignWidth = 560;
-	static constexpr Steinberg::int32 kDesignHeight = 324;
+	static constexpr Steinberg::int32 kDesignHeight = 358;
 
 	StemDeckView (Steinberg::Vst::IEditController* controller, IStemDeckHost* host,
 	              const Steinberg::ViewRect& rect);
@@ -81,7 +81,10 @@ private:
 		ParamBox, // 列表参数：点击切到下一档
 		Toggle,   // 两态参数：点击翻转
 		PathBox,  // 输出目录显示（只读）
+		InputBox, // 输入音频显示（只读）
 		Button,   // 浏览…
+		RunButton,
+		CancelButton,
 		Progress,
 		Status
 	};
@@ -91,6 +94,7 @@ private:
 		ItemKind kind {ItemKind::Label};
 		D2D1_RECT_F rect {0.f, 0.f, 0.f, 0.f};
 		uint32_t paramId {0};
+		bool forInput {false}; // 两个「浏览…」按钮靠它区分：true＝选输入音频
 		std::wstring text;
 	};
 
@@ -128,6 +132,7 @@ private:
 	void onClick (float dipX, float dipY);
 	void cycleParam (uint32_t paramId);
 	void browseOutputDir ();
+	void browseInputFile ();
 
 	Steinberg::Vst::IEditController* controller {nullptr}; // 不持有
 	IStemDeckHost* host {nullptr};                          // 不持有

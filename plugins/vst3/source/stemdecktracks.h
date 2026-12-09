@@ -2,7 +2,8 @@
 // StemDeck VST3 壳——引擎与轨道的静态表（纯 C++，不引 SDK，单测可以直接用）。
 //
 // 口径来源：src/stemdeck/catalog.py（DEFAULT_MODEL、TRACK_LABELS）与三个引擎类的 tracks。
-// 界面显示名用「中文（English）」，内部 key 与输出文件名全小写。
+// 界面文案统一在 stemdeckstrings.h（当前 zh-CN）；本表只留内部 key 与英文短名
+//（参数表核对、日志与错误信息用），内部 key 与输出文件名全小写。
 //
 // M3 提交任务前必须用服务的 `models` 应答复核这张表；不一致就显式报错，
 // 不要静默按其中一边提交（Implement.md「失败显式化」）。
@@ -21,13 +22,13 @@ namespace StemDeck {
 struct TrackDef
 {
 	const char* key;   // 内部 key，全小写；输出文件名 `<输入名>_<key>.wav` 用它
-	const char* label; // 中文名
-	const char* title; // 参数名，宿主通用编辑器里显示（英文首字母大写）
+	const char* label; // 中文名（与 stemdeckstrings.h 的 zh-CN 一致）
+	const char* title; // 英文短名（参数表核对／日志用，不再作为界面标题）
 	uint32_t mask;     // 状态块里的位
 };
 
 inline constexpr TrackDef kTracks[] = {
-    {"speech", "对白", "Speech", 1u << 0},
+    {"speech", "语音", "Speech", 1u << 0},
     {"music", "音乐", "Music", 1u << 1},
     {"sfx", "音效", "Sfx", 1u << 2},
     {"vocals", "人声", "Vocals", 1u << 3},

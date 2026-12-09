@@ -46,8 +46,22 @@ set (stemdeck_sources
     source/stemdeckparamids.h
     source/stemdecktracks.h
     source/stemdeckhost.h
+    # 用户可见文案的集中字符串表（当前 zh-CN，en 预留同形结构）。
+    source/stemdeckstrings.cpp
+    source/stemdeckstrings.h
+    source/stemdecktext.cpp
+    source/stemdecktext.h
     source/stemdeckstate.cpp
     source/stemdeckstate.h
+    # M3：服务接入（发现文件 / JSON 行客户端 / 任务桥）。纯 C++，不引 SDK。
+    source/stemdeckjson.cpp
+    source/stemdeckjson.h
+    source/stemdeckserveinfo.cpp
+    source/stemdeckserveinfo.h
+    source/stemdeckclient.cpp
+    source/stemdeckclient.h
+    source/stemdeckjob.cpp
+    source/stemdeckjob.h
     source/stemdeckfactory.cpp
     source/version.h
     # 单组件基类不在 SDK 的 sdk 库里（只有示例插件自己编它），得由本目标自己编。
@@ -61,8 +75,9 @@ target_compile_features (StemDeck PUBLIC cxx_std_17)
 target_link_libraries (StemDeck PRIVATE sdk)
 
 if (WIN32)
-    # 编辑器骨架自绘：Win32 + Direct2D/DirectWrite + 文件夹选择对话框（Shell）。
-    target_link_libraries (StemDeck PRIVATE user32 gdi32 d2d1 dwrite ole32 shell32)
+    # 编辑器骨架自绘：Win32 + Direct2D/DirectWrite + 文件夹选择对话框（Shell）；
+    # 服务客户端走 Winsock2。
+    target_link_libraries (StemDeck PRIVATE user32 gdi32 d2d1 dwrite ole32 shell32 ws2_32)
     target_compile_options (StemDeck PRIVATE /utf-8)
 endif ()
 
@@ -75,6 +90,7 @@ enable_testing ()
 add_executable (stemdeck_state_test
     tests/state_test.cpp
     source/stemdeckstate.cpp
+    source/stemdecktext.cpp
 )
 target_include_directories (stemdeck_state_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
 target_compile_features (stemdeck_state_test PRIVATE cxx_std_17)
@@ -84,12 +100,55 @@ endif ()
 add_test (NAME stemdeck_state_test COMMAND stemdeck_state_test)
 
 # ---------------------------------------------------------------------------
+# 无界面单测：严格 JSON（解析／序列化）。与状态块共用 stemdecktext 的 UTF-8 口径。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_json_test
+    tests/json_test.cpp
+    source/stemdeckjson.cpp
+    source/stemdecktext.cpp
+)
+target_include_directories (stemdeck_json_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+target_compile_features (stemdeck_json_test PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (stemdeck_json_test PRIVATE /utf-8 /W4)
+endif ()
+add_test (NAME stemdeck_json_test COMMAND stemdeck_json_test)
+
+# ---------------------------------------------------------------------------
+# 无界面单测：服务接入（serve.json 发现、JSON 行客户端、任务桥）。
+# 用进程内假服务跑回环 socket：不起 Python、不碰用户的服务与 serve.json。
+# ---------------------------------------------------------------------------
+add_executable (stemdeck_service_test
+    tests/service_test.cpp
+    tests/fake_server.cpp
+    source/stemdeckclient.cpp
+    source/stemdeckjob.cpp
+    source/stemdeckjson.cpp
+    source/stemdeckserveinfo.cpp
+    source/stemdeckstate.cpp
+    source/stemdeckstrings.cpp
+    source/stemdecktext.cpp
+)
+target_include_directories (stemdeck_service_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/source"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+target_compile_features (stemdeck_service_test PRIVATE cxx_std_17)
+if (WIN32)
+    target_link_libraries (stemdeck_service_test PRIVATE ws2_32)
+endif ()
+if (MSVC)
+    target_compile_options (stemdeck_service_test PRIVATE /utf-8)
+endif ()
+add_test (NAME stemdeck_service_test COMMAND stemdeck_service_test)
+
+# ---------------------------------------------------------------------------
 # 无界面冒烟：加载刚构建的插件二进制，核对参数表与状态往返（不开窗口、不建 IPlugView）。
 # 需要 SDK 的 hosting 库来加载 .vst3，所以链 sdk_hosting。
 # ---------------------------------------------------------------------------
 add_executable (stemdeck_plugin_smoke_test
     tests/plugin_smoke_test.cpp
     source/stemdeckstate.cpp
+    source/stemdecktext.cpp
     # SDK 不把这两份源编进库（validator／audiohost 都是各自编一份），这里照样各编一份。
     ${SDK_ROOT}/public.sdk/source/vst/hosting/module_win32.cpp
     ${SDK_ROOT}/public.sdk/source/common/memorystream.cpp

@@ -19,13 +19,17 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace StemDeck {
+
+struct JobRequest; // stemdeckjob.h，定义在 .cpp 里用
 
 class StemDeckEffect : public Steinberg::Vst::SingleComponentEffect, public IStemDeckHost
 {
 public:
 	StemDeckEffect ();
+	~StemDeckEffect ();
 
 	static Steinberg::FUnknown* createInstance (void*)
 	{
@@ -56,9 +60,16 @@ public:
 	void editParamFromView (uint32_t paramId, double normalized) SMTG_OVERRIDE;
 	std::string outputDir () const SMTG_OVERRIDE;
 	void setOutputDir (const std::string& utf8) SMTG_OVERRIDE;
+	std::string inputPath () const SMTG_OVERRIDE;
+	void setInputPath (const std::string& utf8) SMTG_OVERRIDE;
 	std::string lastStateNote () const SMTG_OVERRIDE;
+	void requestRun () SMTG_OVERRIDE;
+	void requestCancel () SMTG_OVERRIDE;
+	bool taskRunning () const SMTG_OVERRIDE;
+	std::string taskStatus () const SMTG_OVERRIDE;
+	void refreshFromTask () SMTG_OVERRIDE;
 
-	// M3 用：任务线程回报进度。只读参数，不进状态块；只能在消息线程调用。
+	// 把归一化进度推进只读参数。只能在消息线程调用（参数对象不是线程安全的）。
 	void setProgress (double normalized);
 
 	// 状态快照与回填（单测与 M3 提交任务都用它取参数）。
@@ -72,6 +83,12 @@ private:
 	Steinberg::tresult readStateBlock (Steinberg::IBStream* stream);
 	void setStateNote (const std::string& note);
 
+	//--- 任务线程（M3）---
+	void runTask (const JobRequest& request);
+	void setTaskStatus (const std::string& text);
+	void joinFinishedWorker ();
+	void stopWorker ();
+
 	// 处理侧取值：音频线程写、消息线程读，用原子量避免数据竞争。
 	std::atomic<int32_t> modelIndex {0};
 	std::atomic<uint32_t> tracksMask {kTracksAllMask};
@@ -82,7 +99,16 @@ private:
 	// 只在消息线程用（视图、状态读写），仍然加锁，避免宿主在别的线程恢复状态时撞车。
 	mutable std::mutex stateMutex;
 	std::string outputDirValue;
+	std::string inputPathValue;
 	std::string stateNote;
+
+	// 任务线程写、消息线程读。
+	std::atomic<double> progressValue {0.0};
+	std::atomic<int> taskState {0}; // 0＝空闲 1＝在跑 2＝正在取消
+	std::atomic<bool> cancelFlag {false};
+	mutable std::mutex taskMutex;
+	std::string taskStatusText {"尚未提交任务"};
+	std::thread worker;
 };
 
 } // namespace StemDeck

@@ -51,69 +51,6 @@ void appendNote (std::string& note, const char* text)
 } // namespace
 
 //------------------------------------------------------------------------
-bool isValidUtf8 (const uint8_t* data, size_t size)
-{
-	size_t i = 0;
-	while (i < size)
-	{
-		const uint8_t lead = data[i];
-		if (lead < 0x80)
-		{
-			++i;
-			continue;
-		}
-
-		size_t extra = 0;
-		uint32_t cp = 0;
-		if ((lead & 0xE0u) == 0xC0u)
-		{
-			extra = 1;
-			cp = lead & 0x1Fu;
-		}
-		else if ((lead & 0xF0u) == 0xE0u)
-		{
-			extra = 2;
-			cp = lead & 0x0Fu;
-		}
-		else if ((lead & 0xF8u) == 0xF0u)
-		{
-			extra = 3;
-			cp = lead & 0x07u;
-		}
-		else
-		{
-			return false;
-		}
-
-		if (extra > size - i - 1)
-			return false;
-
-		for (size_t k = 1; k <= extra; ++k)
-		{
-			const uint8_t cont = data[i + k];
-			if ((cont & 0xC0u) != 0x80u)
-				return false;
-			cp = (cp << 6) | (cont & 0x3Fu);
-		}
-
-		// 过长编码、代理区、超出 Unicode 范围都判非法。
-		if (extra == 1 && cp < 0x80u)
-			return false;
-		if (extra == 2 && cp < 0x800u)
-			return false;
-		if (extra == 3 && cp < 0x10000u)
-			return false;
-		if (cp > 0x10FFFFu)
-			return false;
-		if (cp >= 0xD800u && cp <= 0xDFFFu)
-			return false;
-
-		i += extra + 1;
-	}
-	return true;
-}
-
-//------------------------------------------------------------------------
 bool encodeState (const State& state, std::vector<uint8_t>& out, std::string& note)
 {
 	out.clear ();

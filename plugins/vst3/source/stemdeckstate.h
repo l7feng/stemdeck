@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "stemdecktext.h"
 #include "stemdecktracks.h"
 
 namespace StemDeck {
@@ -67,7 +68,7 @@ bool encodeState (const State& state, std::vector<uint8_t>& out, std::string& no
 // 读状态块。Ok／OkLegacyV1 时 out 已被填好（越界值已钳制，note 里说明）。
 DecodeStatus decodeState (const uint8_t* data, size_t size, State& out, std::string& note);
 
-// UTF-8 合法性检查（拒绝过长编码与代理区）。
-bool isValidUtf8 (const uint8_t* data, size_t size);
+// UTF-8 合法性检查（拒绝过长编码与代理区）由 stemdecktext.h 提供，
+// 状态块与 JSON 字符串共用同一套规则。
 
 } // namespace StemDeck

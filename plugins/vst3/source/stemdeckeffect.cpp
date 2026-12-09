@@ -4,6 +4,11 @@
 #include "stemdeckeffect.h"
 #include "stemdeckview.h"
 
+#include "stemdeckclient.h"
+#include "stemdeckjob.h"
+#include "stemdeckstrings.h"
+#include "stemdecktext.h"
+
 #include "public.sdk/source/vst/vstaudioprocessoralgo.h"
 #include "public.sdk/source/vst/vstparameters.h"
 
@@ -20,27 +25,32 @@ using namespace Steinberg::Vst;
 
 namespace {
 
-void asciiToString128 (String128 out, const char* ascii)
+void utf8ToString128 (String128 out, const char* utf8)
 {
 	// 注意：out 在这里是退化成指针的形参，sizeof(out) 只有 8 字节，
 	// 用 USTRINGSIZE(out) 会把缓冲区长度算成 4、标题被截成 3 个字符。
-	// 必须按类型取长度。
-	UString (out, str16BufferSize (String128)).fromAscii (ascii);
+	// 必须按类型取长度。文案统一走 UTF-8（见 stemdeckstrings.h），这里转 UTF-16。
+	const std::u16string wide = utf8ToUtf16 (utf8 ? std::string_view (utf8) : std::string_view ());
+	const size_t capacity = str16BufferSize (String128) - 1;
+	const size_t count = wide.size () < capacity ? wide.size () : capacity;
+	for (size_t i = 0; i < count; ++i)
+		out[i] = static_cast<TChar> (wide[i]);
+	out[count] = 0;
 }
 
-// 建一个列表参数：标题与条目都是 ASCII（界面中文由视图自己画）。
+// 建一个列表参数：标题与条目都来自字符串表（stemdeckstrings.h）。
 // defaultIndex 是条目下标，参数当前值与默认值都落在这一档。
 StringListParameter* makeList (const char* title, ParamID id, const char* const* items,
                                size_t count, int32_t defaultIndex)
 {
 	String128 titleBuf {};
-	asciiToString128 (titleBuf, title);
+	utf8ToString128 (titleBuf, title);
 
 	auto* param = new StringListParameter (titleBuf, id);
 	for (size_t i = 0; i < count; ++i)
 	{
 		String128 item {};
-		asciiToString128 (item, items[i]);
+		utf8ToString128 (item, items[i]);
 		param->appendString (item);
 	}
 
@@ -58,6 +68,12 @@ StemDeckEffect::StemDeckEffect ()
 }
 
 //------------------------------------------------------------------------
+StemDeckEffect::~StemDeckEffect ()
+{
+	stopWorker ();
+}
+
+//------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckEffect::initialize (FUnknown* context)
 {
 	tresult result = SingleComponentEffect::initialize (context);
@@ -70,45 +86,48 @@ tresult PLUGIN_API StemDeckEffect::initialize (FUnknown* context)
 
 	//--- 引擎 ---
 	{
-		const char* items[kModelCount] = {};
-		for (size_t i = 0; i < kModelCount; ++i)
-			items[i] = kModels[i].title;
-		parameters.addParameter (makeList ("Model", kParamModel, items, kModelCount, 0));
+		const UiText& text = uiText ();
+		parameters.addParameter (makeList (text.paramModel, kParamModel, text.modelValues,
+		                                   kModelCount, 0));
 	}
 
 	//--- 轨道开关：默认全开 ---
 	{
-		const char* onOff[] = {"Off", "On"};
+		const UiText& text = uiText ();
+		const char* onOff[] = {text.overwriteOff, text.overwriteOn};
 		for (size_t i = 0; i < kTrackCount; ++i)
 			parameters.addParameter (
-			    makeList (kTracks[i].title, trackParamId (i), onOff, 2, 1));
+			    makeList (text.trackValues[i], trackParamId (i), onOff, 2, 1));
 	}
 
-	//--- 质量：非 Standard 目前没有可下发的参数，见 stemdecktracks.h ---
+	//--- 质量：非标准目前没有可下发的参数，见 stemdecktracks.h ---
 	{
-		const char* items[kQualityCount] = {};
-		for (size_t i = 0; i < kQualityCount; ++i)
-			items[i] = kQualities[i].title;
-		parameters.addParameter (makeList ("Quality", kParamQuality, items, kQualityCount, 0));
+		const UiText& text = uiText ();
+		parameters.addParameter (makeList (text.paramQuality, kParamQuality, text.qualityValues,
+		                                   kQualityCount, 0));
 	}
 
 	//--- 设备 ---
 	{
-		const char* items[kDeviceCount] = {};
-		for (size_t i = 0; i < kDeviceCount; ++i)
-			items[i] = kDevices[i].title;
-		parameters.addParameter (makeList ("Device", kParamDevice, items, kDeviceCount, 0));
+		const UiText& text = uiText ();
+		parameters.addParameter (makeList (text.paramDevice, kParamDevice, text.deviceValues,
+		                                   kDeviceCount, 0));
 	}
 
 	//--- 覆盖同名输出 ---
 	{
-		const char* onOff[] = {"Off", "On"};
-		parameters.addParameter (makeList ("Overwrite", kParamOverwrite, onOff, 2, 0));
+		const UiText& text = uiText ();
+		const char* onOff[] = {text.overwriteOff, text.overwriteOn};
+		parameters.addParameter (makeList (text.paramOverwrite, kParamOverwrite, onOff, 2, 0));
 	}
 
 	//--- 只读进度占位，M3 由任务线程写真实进度 ---
-	parameters.addParameter (STR16 ("Progress"), nullptr, kStepCountContinuous, 0.0,
-	                         ParameterInfo::kIsReadOnly, kParamProgress);
+	{
+		String128 progressTitle {};
+		utf8ToString128 (progressTitle, uiText ().paramProgress);
+		parameters.addParameter (progressTitle, nullptr, kStepCountContinuous, 0.0,
+		                         ParameterInfo::kIsReadOnly, kParamProgress);
+	}
 
 	return result;
 }
@@ -116,6 +135,8 @@ tresult PLUGIN_API StemDeckEffect::initialize (FUnknown* context)
 //------------------------------------------------------------------------
 tresult PLUGIN_API StemDeckEffect::terminate ()
 {
+	// 宿主卸载插件时任务可能还在跑：请求取消并等线程收尾（轮询周期 1 s，通常 1～2 s 内返回）。
+	stopWorker ();
 	return SingleComponentEffect::terminate ();
 }
 
@@ -338,6 +359,156 @@ void StemDeckEffect::setProgress (double normalized)
 	if (value > 1.0)
 		value = 1.0;
 	setParamNormalized (kParamProgress, value);
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setTaskStatus (const std::string& text)
+{
+	std::lock_guard<std::mutex> lock (taskMutex);
+	taskStatusText = text;
+}
+
+//------------------------------------------------------------------------
+std::string StemDeckEffect::taskStatus () const
+{
+	std::lock_guard<std::mutex> lock (taskMutex);
+	return taskStatusText;
+}
+
+//------------------------------------------------------------------------
+bool StemDeckEffect::taskRunning () const
+{
+	return taskState.load () != 0;
+}
+
+//------------------------------------------------------------------------
+std::string StemDeckEffect::inputPath () const
+{
+	std::lock_guard<std::mutex> lock (stateMutex);
+	return inputPathValue;
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::setInputPath (const std::string& utf8)
+{
+	if (utf8.size () > kMaxOutDirBytes)
+	{
+		setTaskStatus ("输入音频路径超过 " + std::to_string (kMaxOutDirBytes) + " 字节，已忽略");
+		return;
+	}
+	if (!isValidUtf8 (utf8))
+	{
+		setTaskStatus ("输入音频路径不是合法 UTF-8，已忽略");
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock (stateMutex);
+		inputPathValue = utf8;
+	}
+	// 运行期设置，不进状态块：工程里存的是「上次选了哪个文件」，换工程就没意义了。
+	setTaskStatus (utf8.empty () ? "已清空输入音频" : "输入音频已选定");
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::joinFinishedWorker ()
+{
+	// 只能在消息线程调用；任务线程已经置 taskState=0 之后才 join。
+	if (worker.joinable () && taskState.load () == 0)
+		worker.join ();
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::stopWorker ()
+{
+	cancelFlag.store (true);
+	if (worker.joinable ())
+		worker.join ();
+	taskState.store (0);
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::requestRun ()
+{
+	joinFinishedWorker ();
+	if (taskState.load () != 0)
+	{
+		setTaskStatus ("已有任务在跑：等它结束，或先点取消");
+		return;
+	}
+
+	const State state = currentState ();
+	const std::string input = inputPath ();
+	JobRequest request;
+	std::string error;
+	if (!buildJobRequest (state, input, request, error))
+	{
+		setTaskStatus (error); // 参数不合法：显式报错，不提交
+		return;
+	}
+
+	cancelFlag.store (false);
+	progressValue.store (0.0);
+	taskState.store (1);
+	setTaskStatus ("正在连接分轨台服务…");
+	worker = std::thread ([this, request] { runTask (request); });
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::requestCancel ()
+{
+	if (taskState.load () != 1)
+		return;
+	cancelFlag.store (true);
+	taskState.store (2);
+	setTaskStatus ("正在取消…");
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::refreshFromTask ()
+{
+	// 任务线程只写原子量；这里（消息线程）才碰参数对象。
+	setProgress (progressValue.load ());
+	joinFinishedWorker ();
+}
+
+//------------------------------------------------------------------------
+void StemDeckEffect::runTask (const JobRequest& request)
+{
+	JobResult result;
+	ClientOptions options; // 默认 30 s + 5 s 宽限、10 s 心跳，与 Python 客户端同口径
+	options.clientName = "vst3";
+	Client client (options);
+
+	JobCallbacks callbacks;
+	callbacks.onProgress = [this] (double percent, double, double) {
+		progressValue.store (percent / 100.0);
+	};
+	callbacks.onState = [this] (const std::string& state) {
+		setTaskStatus ("任务状态：" + state);
+	};
+	callbacks.onWarning = [this] (const std::string& message) {
+		setTaskStatus ("警告：" + message);
+	};
+	callbacks.onNote = [this] (const std::string& message) { setTaskStatus (message); };
+
+	try
+	{
+		client.connect (); // 读 serve.json → 连接 → 握手；失败抛 ClientError
+		result = runJob (client, request, cancelFlag, callbacks);
+	}
+	catch (const ClientError& error)
+	{
+		result.outcome = JobOutcome::LocalError;
+		result.errorCode = error.code ();
+		result.errorMessage = error.message ();
+		result.errorHint = error.hint ();
+	}
+
+	setTaskStatus (describeResult (result));
+	if (result.outcome == JobOutcome::Done)
+		progressValue.store (1.0);
+	client.close ();
+	taskState.store (0); // 最后一步：之后消息线程才会 join
 }
 
 //------------------------------------------------------------------------

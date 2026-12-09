@@ -5,6 +5,7 @@
 
 #include "stemdeckhost.h"
 #include "stemdeckparamids.h"
+#include "stemdeckstrings.h"
 #include "stemdecktracks.h"
 
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -37,6 +38,7 @@ constexpr float kValueW = 220.f;
 constexpr float kTrackW = 108.f;
 constexpr float kTrackH = 22.f;
 constexpr float kBrowseW = 76.f;
+constexpr float kButtonW = 84.f;
 constexpr float kProgressH = 10.f;
 constexpr float kStatusH = 20.f;
 constexpr float kCorner = 4.f;
@@ -203,7 +205,7 @@ tresult PLUGIN_API StemDeckView::attached (void* parent, FIDString type)
 	windowDpi = queryDpi (parentHwnd);
 	const float scale = effectiveScale ();
 
-	hwnd = CreateWindowExW (0, kWindowClass, L"StemDeck",
+	hwnd = CreateWindowExW (0, kWindowClass, utf8ToWide (uiText ().windowTitle).c_str (),
 	                        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0,
 	                        static_cast<int> (std::lround (kDesignWidth * scale)),
 	                        static_cast<int> (std::lround (kDesignHeight * scale)), parentHwnd,
@@ -515,20 +517,21 @@ void StemDeckView::layout ()
 		item.text = text;
 		items.push_back (item);
 	};
-
 	// 标题
-	add (ItemKind::Title, makeRect (kPad, y, right, y + kTitleH), 0,
-	     L"StemDeck 分轨台 · S2 M2 骨架（未接服务）");
+	const UiText& text = uiText ();
+	add (ItemKind::Title, makeRect (kPad, y, right, y + kTitleH), 0, utf8ToWide (text.viewTitle));
 	y += kTitleH + kRowGap;
 
 	// 引擎
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"引擎");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelModel));
 	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH), kParamModel,
 	     L"");
 	y += kRowH + kRowGap;
 
 	// 轨道：8 个开关，4 个一行；不属于当前引擎的置灰。
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"轨道");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelTracks));
 	{
 		float cellX = valueLeft;
 		float cellY = y;
@@ -539,43 +542,64 @@ void StemDeckView::layout ()
 				cellX = valueLeft;
 				cellY += kTrackH + kSmallGap;
 			}
-			const std::string label =
-			    std::string (kTracks[i].label) + "（" + kTracks[i].title + "）";
 			add (ItemKind::Toggle, makeRect (cellX, cellY, cellX + kTrackW, cellY + kTrackH),
-			     trackParamId (i), utf8ToWide (label));
+			     trackParamId (i), utf8ToWide (text.trackValues[i]));
 			cellX += kTrackW + kSmallGap;
 		}
 		y = cellY + kTrackH + kRowGap;
 	}
 
 	// 质量
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"质量");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelQuality));
 	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH),
 	     kParamQuality, L"");
 	y += kRowH + kRowGap;
 
 	// 设备
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"设备");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelDevice));
 	add (ItemKind::ParamBox, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH), kParamDevice,
 	     L"");
 	y += kRowH + kRowGap;
 
 	// 覆盖同名输出
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"覆盖同名输出");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelOverwrite));
 	add (ItemKind::Toggle, makeRect (valueLeft, y, valueLeft + kValueW, y + kRowH),
-	     kParamOverwrite, L"覆盖同名输出");
+	     kParamOverwrite, utf8ToWide (text.labelOverwrite));
 	y += kRowH + kRowGap;
 
 	// 输出目录
-	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0, L"输出目录");
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelOutputDir));
 	add (ItemKind::PathBox,
 	     makeRect (valueLeft, y, right - kBrowseW - kSmallGap, y + kRowH), 0, L"");
-	add (ItemKind::Button, makeRect (right - kBrowseW, y, right, y + kRowH), 0, L"浏览…");
+	add (ItemKind::Button, makeRect (right - kBrowseW, y, right, y + kRowH), 0,
+	     utf8ToWide (text.buttonBrowse));
 	y += kRowH + kRowGap;
 
-	// 进度与状态行
-	add (ItemKind::Progress, makeRect (kPad, y, right, y + kProgressH), kParamProgress, L"");
-	y += kProgressH + kSmallGap;
+	// 输入音频（M3：手动选；宿主取音频在后续里程碑）
+	add (ItemKind::Label, makeRect (kPad, y, valueLeft - kSmallGap, y + kRowH), 0,
+	     utf8ToWide (text.labelInput));
+	add (ItemKind::InputBox,
+	     makeRect (valueLeft, y, right - kBrowseW - kSmallGap, y + kRowH), 0, L"");
+	add (ItemKind::Button, makeRect (right - kBrowseW, y, right, y + kRowH), 0,
+	     utf8ToWide (text.buttonBrowse));
+	items.back ().forInput = true;
+	y += kRowH + kRowGap;
+
+	// 运行／取消 + 进度条
+	add (ItemKind::RunButton, makeRect (kPad, y, kPad + kButtonW, y + kRowH), 0,
+	     utf8ToWide (text.buttonRun));
+	add (ItemKind::CancelButton, makeRect (kPad + kButtonW + kSmallGap, y,
+	                                       kPad + 2 * kButtonW + kSmallGap, y + kRowH),
+	     0, utf8ToWide (text.buttonCancel));
+	add (ItemKind::Progress,
+	     makeRect (kPad + 2 * kButtonW + 2 * kSmallGap, y + (kRowH - kProgressH) / 2.f, right,
+	               y + (kRowH + kProgressH) / 2.f),
+	     kParamProgress, L"");
+	y += kRowH + kSmallGap;
 	add (ItemKind::Status, makeRect (kPad, y, right, y + kStatusH), 0, L"");
 }
 
@@ -619,21 +643,24 @@ double StemDeckView::paramNormalized (uint32_t paramId) const
 std::wstring StemDeckView::paramText (uint32_t paramId) const
 {
 	if (!controller)
-		return L"（无控制器）";
+		return utf8ToWide (uiText ().statusNoController);
 	String128 text {};
 	if (controller->getParamStringByValue (static_cast<ParamID> (paramId),
 	                                       paramNormalized (paramId), text) != kResultTrue)
-		return L"（读不到）";
+		return utf8ToWide (uiText ().statusUnreadable);
 	return string128ToWide (text);
 }
 
 //------------------------------------------------------------------------
 std::wstring StemDeckView::statusText () const
 {
-	std::wstring note = host ? utf8ToWide (host->lastStateNote ()) : std::wstring ();
-	if (note.empty ())
-		note = L"尚未读写状态";
-	return L"S2 M2 骨架 · 任务链路 M3 接入 · 状态：" + note;
+	std::wstring text = host ? utf8ToWide (host->taskStatus ()) : std::wstring ();
+	if (text.empty ())
+		text = utf8ToWide (uiText ().statusIdle);
+	const std::wstring note = host ? utf8ToWide (host->lastStateNote ()) : std::wstring ();
+	if (!note.empty ())
+		text += utf8ToWide (uiText ().statusSeparator) + note;
+	return text;
 }
 
 //------------------------------------------------------------------------
@@ -678,12 +705,7 @@ void StemDeckView::drawItem (const Item& item)
 			fillRound (item.rect, brushPanel);
 			strokeRound (item.rect, brushBorder);
 			std::wstring value = paramText (item.paramId);
-			if (item.paramId == kParamQuality &&
-			    indexFromNormalized (paramNormalized (kParamQuality), kQualityCount) != 0)
-			{
-				// 非标准档位服务契约里还没有对应字段，界面上说清楚，别让人以为已经在生效。
-				value += L"（未接服务）";
-			}
+			// 「未接服务」的标记已经写在质量档位的取值文案里（见 stemdeckstrings.cpp），这里不再追加。
 			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
 			                                       item.rect.right - kTextInset, item.rect.bottom);
 			drawText (value, textRect, fontBody, brushText);
@@ -712,7 +734,20 @@ void StemDeckView::drawItem (const Item& item)
 			strokeRound (item.rect, brushBorder);
 			std::wstring path = host ? utf8ToWide (host->outputDir ()) : std::wstring ();
 			if (path.empty ())
-				path = L"（未设置：按服务约定落在输入文件旁的 stemdeck_out）";
+				path = utf8ToWide (uiText ().placeholderOutputDir);
+			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
+			                                       item.rect.right - kTextInset, item.rect.bottom);
+			drawText (path, textRect, fontSmall, brushText);
+			break;
+		}
+
+		case ItemKind::InputBox:
+		{
+			fillRound (item.rect, brushPanel);
+			strokeRound (item.rect, brushBorder);
+			std::wstring path = host ? utf8ToWide (host->inputPath ()) : std::wstring ();
+			if (path.empty ())
+				path = utf8ToWide (uiText ().placeholderInput);
 			const D2D1_RECT_F textRect = makeRect (item.rect.left + kTextInset, item.rect.top,
 			                                       item.rect.right - kTextInset, item.rect.bottom);
 			drawText (path, textRect, fontSmall, brushText);
@@ -724,6 +759,24 @@ void StemDeckView::drawItem (const Item& item)
 			strokeRound (item.rect, brushAccent);
 			drawText (item.text, item.rect, fontButton, brushText);
 			break;
+
+		case ItemKind::RunButton:
+		{
+			const bool busy = host && host->taskRunning ();
+			fillRound (item.rect, busy ? brushPanel : brushAccent);
+			strokeRound (item.rect, brushBorder);
+			drawText (item.text, item.rect, fontButton, busy ? brushDim : brushText);
+			break;
+		}
+
+		case ItemKind::CancelButton:
+		{
+			const bool busy = host && host->taskRunning ();
+			fillRound (item.rect, brushPanel);
+			strokeRound (item.rect, busy ? brushAccent : brushBorder);
+			drawText (item.text, item.rect, fontButton, busy ? brushText : brushDim);
+			break;
+		}
 
 		case ItemKind::Progress:
 		{
@@ -793,7 +846,22 @@ void StemDeckView::onClick (float dipX, float dipY)
 				cycleParam (item.paramId);
 				return;
 			case ItemKind::Button:
-				browseOutputDir ();
+				if (item.forInput)
+					browseInputFile ();
+				else
+					browseOutputDir ();
+				return;
+			case ItemKind::RunButton:
+				if (host)
+					host->requestRun ();
+				if (hwnd)
+					InvalidateRect (hwnd, nullptr, FALSE);
+				return;
+			case ItemKind::CancelButton:
+				if (host)
+					host->requestCancel ();
+				if (hwnd)
+					InvalidateRect (hwnd, nullptr, FALSE);
 				return;
 			default:
 				return;
@@ -852,6 +920,65 @@ void StemDeckView::browseOutputDir ()
 }
 
 //------------------------------------------------------------------------
+void StemDeckView::browseInputFile ()
+{
+	if (!host || !hwnd)
+		return;
+
+	ComScope com;
+	IFileOpenDialog* dialog = nullptr;
+	if (FAILED (CoCreateInstance (__uuidof (FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+	                              IID_PPV_ARGS (&dialog))) ||
+	    !dialog)
+		return;
+
+	DWORD options = 0;
+	dialog->GetOptions (&options);
+	dialog->SetOptions (options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST |
+	                    FOS_NOCHANGEDIR);
+
+	// 只列音频；M3 由用户手动选文件，宿主取音频在后续里程碑。
+	static const std::wstring audioName = utf8ToWide (uiText ().filterAudio);
+	static const std::wstring allName = utf8ToWide (uiText ().filterAll);
+	static const COMDLG_FILTERSPEC filters[] = {
+	    {audioName.c_str (), L"*.wav;*.flac;*.mp3;*.ogg;*.m4a;*.aiff;*.aif"},
+	    {allName.c_str (), L"*.*"},
+	};
+	dialog->SetFileTypes (static_cast<UINT> (sizeof (filters) / sizeof (filters[0])), filters);
+
+	const std::wstring current = utf8ToWide (host->inputPath ());
+	if (!current.empty ())
+	{
+		IShellItem* file = nullptr;
+		if (SUCCEEDED (SHCreateItemFromParsingName (current.c_str (), nullptr,
+		                                            IID_PPV_ARGS (&file))) &&
+		    file)
+		{
+			dialog->SetFileName (current.c_str ());
+			file->Release ();
+		}
+	}
+
+	if (SUCCEEDED (dialog->Show (hwnd)))
+	{
+		IShellItem* item = nullptr;
+		if (SUCCEEDED (dialog->GetResult (&item)) && item)
+		{
+			PWSTR path = nullptr;
+			if (SUCCEEDED (item->GetDisplayName (SIGDN_FILESYSPATH, &path)) && path)
+			{
+				host->setInputPath (wideToUtf8 (path));
+				CoTaskMemFree (path);
+			}
+			item->Release ();
+		}
+	}
+
+	dialog->Release ();
+	InvalidateRect (hwnd, nullptr, FALSE);
+}
+
+//------------------------------------------------------------------------
 LRESULT CALLBACK StemDeckView::wndProc (HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	StemDeckView* self = nullptr;
@@ -889,6 +1016,9 @@ LRESULT StemDeckView::handleMessage (HWND hWnd, UINT message, WPARAM wParam, LPA
 		case WM_TIMER:
 			if (wParam == kRefreshTimerId)
 			{
+				// 任务线程只写原子量；进度在这里（消息线程）推进参数。
+				if (host)
+					host->refreshFromTask ();
 				refreshScale ();
 				InvalidateRect (hWnd, nullptr, FALSE);
 				return 0;
