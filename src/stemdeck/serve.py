@@ -526,12 +526,14 @@ class Service(object):
         if op == proto.OP_STATUS:
             job_id = params.get("job_id")
             if job_id:
-                return {"job": self._get_job(job_id).to_dict()}
+                job = self._get_job(job_id)
+                self._authorize(job, session, "查询任务")
+                return {"job": job.to_dict()}
             return self.status()
         if op == proto.OP_JOBS:
             return self._list_jobs(params)
         if op == proto.OP_CANCEL:
-            return self._cancel(params.get("job_id"))
+            return self._cancel(params.get("job_id"), session)
         if op == proto.OP_WAIT:
             return self.wait_job(params.get("job_id"), session,
                                  params.get("timeout"), req_id)
@@ -595,6 +597,19 @@ class Service(object):
                                       "服务重启后旧任务号失效")
         return job
 
+    def _authorize(self, job, session, action):
+        """校验任务归属：只有提交该任务的会话能查询 / 等待 / 取消。
+
+        归属字段复用既有的 ``Job.session``（提交时的会话号），不新增字段、不新增错误码，
+        拒绝时复用 ``ERR_UNAUTHORIZED``。内部调用（``session`` 为 None，如服务端轮询）绕过。
+        """
+        if session is None or job.session == session.id:
+            return
+        raise proto.ProtocolError(
+            proto.ERR_UNAUTHORIZED,
+            "任务 %s 不属于当前会话，%s被拒绝" % (job.id, action),
+            "只有提交该任务的会话可以%s；握手令牌只证明本机身份，不做跨会话归属" % action)
+
     def _submit(self, params, session):
         params = dict(params or {})
         params.setdefault("device", self.cfg.device)
@@ -636,8 +651,11 @@ class Service(object):
         return {"job_id": job.id, "state": job.state, "position": position,
                 "job": job.to_dict()}
 
-    def _cancel(self, job_id):
+    def _cancel(self, job_id, session=None):
         job = self._get_job(job_id)
+        # 鉴权先于任何状态改动：非 owner 不碰 cancel_requested、不起定时器；
+        # 也先于终态判据，避免已收尾任务的归属信息被跨会话探到。
+        self._authorize(job, session, "取消任务")
         if job.done_event.is_set():
             return {"job": job.to_dict(), "already_finished": True}
         # 审查 F15：排队中取消必须「锁内原子地判状态 + 移除」。
@@ -703,6 +721,7 @@ class Service(object):
         返回 DEFERRED 表示「应答已登记，稍后发出」。
         """
         job = self._get_job(job_id)
+        self._authorize(job, session, "等待任务")
         if job.done_event.is_set():
             return {"job": job.to_dict(), "pending": False}
         if session is None or req_id is None:

@@ -1239,6 +1239,76 @@ class TestCancelRace(ServeTestCase):
         self.assertEqual(job.state, proto.ST_DONE)
 
 
+class TestOwnerAuth(ServeTestCase):
+    """S1 §11 收口（B1/B7）：任务只归提交会话，非 owner 的 status/wait/cancel 被拒。"""
+
+    def _two_clients_one_job(self, input_name="ok.wav"):
+        self.start_server()
+        owner = self.client()
+        other = self.client()
+        job_id = self.submit(owner, input_name)["job_id"]
+        return owner, other, job_id
+
+    def test_non_owner_status_rejected(self):
+        _owner, other, job_id = self._two_clients_one_job()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            other.status(job_id)
+        self.assertEqual(ctx.exception.code, proto.ERR_UNAUTHORIZED)
+
+    def test_non_owner_wait_rejected(self):
+        _owner, other, job_id = self._two_clients_one_job()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            other.wait(job_id, timeout=5)
+        self.assertEqual(ctx.exception.code, proto.ERR_UNAUTHORIZED)
+
+    def test_non_owner_cancel_rejected(self):
+        _owner, other, job_id = self._two_clients_one_job()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            other.cancel(job_id)
+        self.assertEqual(ctx.exception.code, proto.ERR_UNAUTHORIZED)
+        # 被拒之后：取消位与状态都没被触碰
+        job = self.server.service.jobs[job_id]
+        self.assertFalse(job.cancel_requested)
+
+    def test_owner_status_wait_and_cancel_ok(self):
+        owner, _other, job_id = self._two_clients_one_job()
+        job = owner.status(job_id)["job"]
+        self.assertEqual(job["id"], job_id)
+        done = owner.wait(job_id)
+        self.assertEqual(done["state"], proto.ST_DONE)
+        # 终态再取消：幂等回执 already_finished
+        res = owner.cancel(job_id)
+        self.assertTrue(res.get("already_finished"))
+
+    def test_non_owner_cancel_leaves_job_intact(self):
+        owner, other, job_id = self._two_clients_one_job()
+        with self.assertRaises(client_mod.ServeError) as ctx:
+            other.cancel(job_id)
+        self.assertEqual(ctx.exception.code, proto.ERR_UNAUTHORIZED)
+        job = self.server.service.jobs[job_id]
+        self.assertFalse(job.cancel_requested)
+        self.assertIn(job.state, (proto.ST_QUEUED, proto.ST_LOADING,
+                                  proto.ST_RUNNING, proto.ST_WRITING))
+        # owner 不受影响，照常等到完成
+        done = owner.wait(job_id)
+        self.assertEqual(done["state"], proto.ST_DONE)
+
+    def test_disconnected_owner_finish_does_not_hang(self):
+        self.start_server()
+        cli = self.client()
+        job_id = self.submit(cli, "ok.wav")["job_id"]
+        cli.close()                      # owner 直接断开，不留等待登记
+        svc = self.server.service
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if svc.jobs[job_id].done_event.is_set():
+                break
+            time.sleep(0.1)
+        self.assertTrue(svc.jobs[job_id].done_event.is_set(),
+                        "owner 断开后任务应当照常收尾，不能挂死")
+        self.server.stop()               # 停机收尾同样不能挂死
+
+
 class TestOutputCommit(ServeTestCase):
     """审查 F17（提交事务）与 F18（写盘阶段取消）。"""
 
