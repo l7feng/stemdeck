@@ -1309,6 +1309,42 @@ class TestOwnerAuth(ServeTestCase):
         self.server.stop()               # 停机收尾同样不能挂死
 
 
+class TestEventRouting(ServeTestCase):
+    """B5-min：任务事件只投 owner 会话；不新增 subscribe op，只收窄 broadcast 范围。"""
+
+    def test_job_events_only_reach_owner(self):
+        self.start_server()
+        owner = self.client()
+        other = self.client()
+        owner_events, other_events = [], []
+        owner.on_event = owner_events.append
+        other.on_event = other_events.append
+        job_id = self.submit(owner, "ok.wav")["job_id"]
+        owner.wait(job_id)
+        self.assertTrue([e for e in owner_events if e.get("job_id") == job_id],
+                        "owner 必须收到本任务事件")
+        self.assertFalse([e for e in other_events if e.get("job_id") == job_id],
+                         "非 owner 会话收不到别人任务的事件")
+
+    def test_two_owners_receive_only_their_own_events(self):
+        self.start_server()
+        a = self.client()
+        b = self.client()
+        a_events, b_events = [], []
+        a.on_event = a_events.append
+        b.on_event = b_events.append
+        job_a = self.submit(a, "ok.wav")["job_id"]
+        job_b = self.submit(b, "ok.wav")["job_id"]
+        a.wait(job_a)
+        b.wait(job_b)
+        self.assertTrue([e for e in a_events if e.get("job_id") == job_a])
+        self.assertFalse([e for e in a_events if e.get("job_id") == job_b],
+                         "会话 A 不该收到会话 B 任务的事件")
+        self.assertTrue([e for e in b_events if e.get("job_id") == job_b])
+        self.assertFalse([e for e in b_events if e.get("job_id") == job_a],
+                         "会话 B 不该收到会话 A 任务的事件")
+
+
 class TestOutputCommit(ServeTestCase):
     """审查 F17（提交事务）与 F18（写盘阶段取消）。"""
 

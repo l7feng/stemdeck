@@ -507,8 +507,25 @@ class Service(object):
                                           {"job": entry["job"].to_dict(),
                                            "pending": True}))
 
-    # -- 广播 -----------------------------------------------------------
+    # -- 事件投递 ---------------------------------------------------------
     def broadcast(self, msg):
+        """投递事件。
+
+        带 ``job_id`` 的任务事件只投给该任务的 owner 会话（``Job.session``）；
+        无任务归属的服务级事件（``job_id`` 为 None，如模型卸载日志）维持全播。
+        应答不走这里，应答通道（respq）不受影响。
+        """
+        job_id = msg.get("job_id")
+        if job_id:
+            with self.jobs_lock:
+                job = self.jobs.get(job_id)
+            if job is not None:
+                if job.session:
+                    with self.sessions_lock:
+                        sess = self.sessions.get(job.session)
+                    if sess is not None:
+                        sess.send(msg)
+                return
         with self.sessions_lock:
             sessions = list(self.sessions.values())
         for sess in sessions:
