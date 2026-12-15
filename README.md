@@ -60,6 +60,8 @@ python -m stemdeck.cli gui 输入.wav --out 输出目录 --page music --model ht
 - 支持拖放文件与文件夹；运行中可「停止」，已写出的文件保留，未开始的文件不处理。
 - 环境变量：`STEMDECK_AUTOSTART=1` 启动后自动开跑，`STEMDECK_AUTOCLOSE=1` 完成后自动关窗（自动化验证用）。
 
+运行期数据统一在 `D:/Apps/stemdeck/data/`（`serve.json`、`inflight.json`、`serve.log`；可用 `STEMDECK_RUNTIME_DIR` 覆盖），音效生成产物默认落 `D:/Apps/stemdeck/clips/音效生成/`。打包交付（S4）未做，故本次只改默认路径，未生成安装目录。
+
 界面自测（离屏，不抢前台焦点）：
 
 ```

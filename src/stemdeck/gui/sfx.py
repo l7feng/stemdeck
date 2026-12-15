@@ -33,7 +33,8 @@ SETTINGS = ("7F-IDW", "StemDeck-SFX")
 
 
 def default_out_dir():
-    d = os.path.join("D:\\", "My-Software", "StemDeck", "output", "音效生成")
+    # 产物落软件数据根的 clips/ 下；D: 不可用时退回「文档」。
+    d = os.path.join("D:\\", "Apps", "stemdeck", "clips", "音效生成")
     if not os.path.isdir("D:\\"):
         d = os.path.join(os.path.expanduser("~"), "Documents", "StemDeck 音效")
     return d

@@ -260,6 +260,9 @@ def runtime_dir():
     env = os.environ.get("STEMDECK_RUNTIME_DIR")
     if env:
         return os.path.abspath(env)
+    # 统一到软件数据根；D: 不可用时退回用户本地应用数据目录。
+    if os.name == "nt" and os.path.isdir("D:\\"):
+        return os.path.join("D:\\", "Apps", "stemdeck", "data")
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         return os.path.join(base, "StemDeck")
