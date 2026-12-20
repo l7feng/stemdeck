@@ -34,13 +34,13 @@ tests/            test_core.py 后端单测、gui_smoke.py 分离界面自测、
 tools/            check-theme-sync.ps1 核对主题副本；make_icon.py 由 SVG 渲染并打包图标
 ```
 
-源码仓只放代码：venv 与权重都在仓库外（`D:/My-Software/StemDeck/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`、`D:/My-Software/Woosh/`）。
+源码仓只放代码：venv 与权重都在仓库外（`D:/Apps/stemdeck/app/python/`、`D:/My-Software/UVR5/`、`D:/My-Software/BanditV2/`、`D:/My-Software/Woosh/`）。
 
 ## 运行
 
 ```
-D:\My-Software\StemDeck\python\python.exe -m stemdeck.cli list
-D:\My-Software\StemDeck\python\python.exe -m stemdeck.cli separate 输入.wav --engine bandit --out 输出目录
+D:\Apps\stemdeck\app\python\Scripts\python.exe -m stemdeck.cli list
+D:\Apps\stemdeck\app\python\Scripts\python.exe -m stemdeck.cli separate 输入.wav --engine bandit --out 输出目录
 ```
 
 （从本仓根以 `PYTHONPATH=src` 运行，或先 `pip install -e .`。）
@@ -102,7 +102,7 @@ python tools/make_icon.py
 - demucs 4.0.1：UVR 的 python39 已装
 - Bandit 模型定义：`D:/My-Software/BanditV2/bandit-v2`（官方源码，运行时加入 sys.path）
 - MDX23C 模型定义：`D:/My-Software/UVR5/app/lib_v5/tfc_tdf_v3.py`
-- Woosh 音效生成：`D:/My-Software/Woosh/`（WinPython 3.12 + torch 2.8.0+cu128，权重在 `Woosh/checkpoints/`，模型缓存锁定在 `Woosh/hf_cache/`）。代码 MIT、权重 CC-BY-NC 4.0，**不能商用**。
+- Woosh 音效生成：`D:/My-Software/Woosh/`（目录联接 → `E:/My-Software/Woosh`；WinPython 3.12 + torch 2.8.0+cu128，权重在 `Woosh/checkpoints/`，模型缓存锁定在 `Woosh/hf_cache/`）。代码 MIT、权重 CC-BY-NC 4.0，**不能商用**。
 
 ## 已知限制
 
