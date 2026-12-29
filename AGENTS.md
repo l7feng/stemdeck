@@ -2,7 +2,7 @@
 
 本文件给后续接手的人/Agent 使用，只写现状与硬约束；面向使用者的口径见 [`README.md`](README.md)。
 
-分轨台：把 Bandit v2 multi（影视三轨）、MDX23C-InstVoc HQ、htdemucs_ft（音乐）三个分离引擎收进同一套后端与 PySide6 界面。Python 3.9 + torch 2.0.1+cu118，源码仓只放代码，venv 与权重都在仓外。当前版本 `0.1.2`（`pyproject.toml`）。原 Woosh 音效生成窗口已于 2026-12-22 拆为独立工具 Woosh Studio（`D:/Ai-Files/Repos/woosh-studio/`），本仓不再含 `sfx` 模块、音效生成按钮与 `sfx` 子命令。
+分轨台：把 Bandit v2 multi（影视三轨）、MDX23C-InstVoc HQ、htdemucs_ft（音乐）三个分离引擎收进同一套后端与 PySide6 界面。Python 3.9 + torch 2.0.1+cu118，源码仓只放代码，venv 与权重都在仓外。当前版本 `0.1.2`（`pyproject.toml`）。原 Woosh 音效生成窗口已于 2026-12-22 拆为独立工具 Woosh Studio；该独立仓库 `D:/Ai-Files/Repos/woosh-studio/` 其后已删除，不再作为现役路径。本仓不再含 `sfx` 模块、音效生成按钮与 `sfx` 子命令。
 
 ## 目录职责
 
